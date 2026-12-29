@@ -3,7 +3,7 @@ requests
 discord.py
 fastapi[standard]
 uvicorn
-psycopg2-binary
+psycopg[binary]
 asyncpg
 sqlalchemy
 pytest
