@@ -226,6 +226,8 @@ class GuildWithdrawRequestView(discord.ui.View):
                     )
                 except discord.Forbidden:
                     pass
+                from bot.main import fill_orders
+                await fill_orders()  # they may be able to afford an order now
             except ValueError as e:
                 await interaction.response.edit_message(
                     embed=discord.Embed(

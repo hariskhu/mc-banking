@@ -1,0 +1,245 @@
+"""Purchase orders, and the cleanup that keeps old records from piling up."""
+import pytest
+
+from app.services.banking import admin_change_player_bal, player_transfer
+from app.services.maintenance import database_size_mb, delete_old_records
+from app.services.materials import quote_withdrawal
+from app.services.orders import (
+    cancel_order,
+    collect_order,
+    fill_open_orders,
+    get_orders,
+    get_reserved,
+    place_order,
+)
+from app.models.purchase_order import OrderStatus
+from app.services.terminals import (
+    check_no_open_orders,
+    confirm_withdrawal,
+    refund_pending_withdrawal,
+)
+from scenarios import COPPER, DIAMOND, GOLD, IRON, NOBODY, D, as_items
+
+
+@pytest.fixture
+def supplier(bank):
+    """Has stocked 20 diamonds, far below target, so they cost $40 each."""
+    supplier = bank.player("supplier")
+    bank.deposit(supplier, (DIAMOND, 20))
+    return supplier
+
+
+@pytest.fixture
+def alice(bank, supplier):
+    return bank.player("alice", 1000)
+
+
+def order(bank, player, mc_id, quantity, maximum):
+    return bank.run(place_order, player, mc_id, quantity, D(maximum))
+
+
+def fill(bank):
+    return [(e.order_id, e.filled) for e in bank.run(fill_open_orders)]
+
+
+def statuses(bank, player):
+    return {o["id"]: o["status"] for o in bank.run(get_orders, player)}
+
+
+# ── Placing and cancelling ───────────────────────────────────────────────────
+
+def test_order_takes_no_money_until_it_fills(bank, alice):
+    first = order(bank, alice, DIAMOND, 10, 300)
+    assert fill(bank) == []
+    assert (bank.balance(alice), bank.supply(DIAMOND)) == (1000, 20)
+    [shown] = bank.run(get_orders, alice)
+    assert (shown["id"], shown["description"], shown["waiting_for"]) == (first, "Diamond (10)", "price (now $400.00)")
+
+
+@pytest.mark.parametrize("mc_id, quantity, maximum, match", [
+    (DIAMOND, 0, 5, "positive"),
+    (DIAMOND, 5, 0, "positive"),
+    (IRON, 90, "9.99", "never fill"),
+    (IRON, 81 * 64 * 28, 100_000, "barrel"),
+    ("minecraft:dirt", 1, 5, "Unknown material"),
+])
+def test_order_refused(bank, alice, mc_id, quantity, maximum, match):
+    with pytest.raises(ValueError, match=match):
+        order(bank, alice, mc_id, quantity, maximum)
+    assert bank.run(get_orders, alice) == []
+
+
+def test_order_unregistered_or_too_many(bank, alice):
+    with pytest.raises(ValueError, match="No player account"):
+        order(bank, NOBODY, DIAMOND, 1, 5)
+    for _ in range(5):
+        order(bank, alice, DIAMOND, 1, 5)
+    with pytest.raises(ValueError, match="at most 5"):
+        order(bank, alice, DIAMOND, 1, 5)
+
+
+def test_cancel(bank, alice, supplier):
+    mine = order(bank, alice, DIAMOND, 1, 5)
+    with pytest.raises(ValueError, match="no order"):
+        bank.run(cancel_order, supplier, mine)
+    bank.run(cancel_order, alice, mine)
+    assert bank.run(get_orders, alice) == []
+    with pytest.raises(ValueError, match="already"):
+        bank.run(cancel_order, alice, mine)
+
+
+async def test_open_order_blocks_direct_withdrawals_but_not_spending(bank, alice, supplier):
+    spawn, mine = bank.terminal(), order(bank, alice, GOLD, 9, 1)
+    with pytest.raises(ValueError, match="open purchase order"):
+        bank.run(check_no_open_orders, alice)
+    with pytest.raises(ValueError, match="open purchase order"):
+        await bank.request(alice, spawn, (DIAMOND, 1))
+
+    bank.run(player_transfer, alice, supplier, D(1000))
+    assert bank.balance(alice) == 0
+    bank.run(player_transfer, supplier, alice, D(1000))
+
+    bank.run(cancel_order, alice, mine)
+    await bank.request(alice, spawn, (DIAMOND, 1))
+    assert bank.balance(alice) == 960
+
+
+# ── Filling ──────────────────────────────────────────────────────────────────
+
+def test_fills_when_the_price_drops(bank, alice, supplier):
+    mine = order(bank, alice, DIAMOND, 10, 300)
+    bank.deposit(supplier, (DIAMOND, 100))
+    assert fill(bank) == []  # 120 in the vault: about $30 each
+    bank.deposit(supplier, (DIAMOND, 100))
+    cost = bank.run(quote_withdrawal, DIAMOND, 10)
+    assert cost < 300
+
+    assert fill(bank) == [(mine, True)]
+    assert (bank.balance(alice), bank.supply(DIAMOND)) == (1000 - cost, 210)
+    assert statuses(bank, alice) == {mine: OrderStatus.ready}
+    assert bank.run(get_reserved) == {DIAMOND: 10}
+    assert fill(bank) == []
+
+
+def test_exactly_the_maximum_is_enough(bank, alice):
+    mine = order(bank, alice, DIAMOND, 10, 400)
+    assert fill(bank) == [(mine, True)]
+    assert bank.balance(alice) == 600
+
+
+def test_oldest_goes_first_and_others_are_tried_next(bank, alice):
+    bob, carol = bank.player("bob", 1000), bank.player("carol", 1000)
+    too_cheap = order(bank, alice, DIAMOND, 10, 100)
+    first = order(bank, bob, DIAMOND, 15, 700)
+    no_stock_left = order(bank, carol, DIAMOND, 15, 700)
+    small = order(bank, carol, DIAMOND, 5, 700)
+    assert fill(bank) == [(first, True), (small, True)]
+    assert statuses(bank, alice) == {too_cheap: OrderStatus.open}
+    [waiting, _] = bank.run(get_orders, carol)
+    assert (waiting["id"], waiting["waiting_for"], waiting["ahead"]) == (no_stock_left, "stock", 1)
+
+
+def test_iron_orders_wait_for_stock(bank, alice, supplier):
+    mine = order(bank, alice, IRON, 90, 10)
+    assert fill(bank) == []
+    bank.deposit(supplier, (IRON, 90))
+    assert fill(bank) == [(mine, True)]
+    assert bank.balance(alice) == 990
+
+
+def test_cannot_afford_it_yet(bank, alice):
+    """Skipped, told once, and keeps its place in line."""
+    poor = bank.player("poor", 10)
+    first, second = order(bank, poor, DIAMOND, 15, 700), order(bank, alice, DIAMOND, 5, 700)
+    assert fill(bank) == [(first, False), (second, True)]
+    assert fill(bank) == []
+    assert bank.balance(poor) == 10
+    third = order(bank, alice, DIAMOND, 15, 700)
+    bank.run(admin_change_player_bal, poor, D(1000))
+    assert fill(bank) == [(first, True)]
+    assert statuses(bank, alice)[third] == OrderStatus.open
+
+
+# ── Collecting ───────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def filled(bank, alice):
+    mine = order(bank, alice, DIAMOND, 10, 400)
+    fill(bank)
+    return mine
+
+
+async def collect(bank, player, terminal, order_id=None):
+    await bank.run_async(collect_order, player, terminal, order_id)
+    return bank.pending()[-1]
+
+
+async def test_collect(bank, alice, filled):
+    spawn = bank.terminal(online=False)
+    socket = bank.connect(spawn)
+    withdrawal = await collect(bank, alice, spawn)
+    assert socket.sent == [{"type": "dispense", "payload": {
+        "withdrawal_id": withdrawal, "discord_id": alice, "items": as_items([(DIAMOND, 10)]),
+    }}]
+    with pytest.raises(ValueError, match="no filled orders"):
+        await collect(bank, alice, spawn)
+
+    bank.run(confirm_withdrawal, spawn, withdrawal, as_items([(DIAMOND, 10)]))
+    assert (bank.balance(alice), bank.supply(DIAMOND)) == (600, 10)
+    assert (bank.run(get_orders, alice), bank.run(get_reserved)) == ([], {})
+
+
+async def test_what_is_not_dispensed_can_be_collected_again(bank, alice, filled):
+    spawn = bank.terminal()
+    result = bank.run(confirm_withdrawal, spawn, await collect(bank, alice, spawn), as_items([(DIAMOND, 4)]))
+    assert result == {"discord_id": alice, "refund": 0, "order_to_collect": filled}
+    assert bank.run(get_orders, alice)[0]["description"] == "Diamond (6)"
+    bank.run(refund_pending_withdrawal, await collect(bank, alice, spawn, filled))
+    assert bank.run(get_reserved) == {DIAMOND: 6}
+    bank.run(confirm_withdrawal, spawn, await collect(bank, alice, spawn), as_items([(DIAMOND, 6)]))
+    # Paid once, and no diamonds appeared or vanished
+    assert (bank.balance(alice), bank.supply(DIAMOND), bank.run(get_reserved)) == (600, 10, {})
+
+
+async def test_collect_refused(bank, alice, supplier, filled):
+    spawn = bank.terminal(online=False)
+    with pytest.raises(ValueError, match="not currently online"):
+        await collect(bank, alice, spawn)
+    bank.connect(spawn)
+    with pytest.raises(ValueError, match="no filled orders"):
+        await collect(bank, supplier, spawn)
+    with pytest.raises(ValueError, match="no filled order #"):
+        await collect(bank, supplier, spawn, filled)
+    bank.connect(spawn, broken=True)
+    with pytest.raises(ValueError, match="still ready"):
+        await collect(bank, alice, spawn)
+    assert statuses(bank, alice) == {filled: OrderStatus.ready}
+
+
+# ── Cleanup ──────────────────────────────────────────────────────────────────
+
+async def test_cleanup_keeps_everything_unfinished(bank, alice, filled):
+    spawn = bank.terminal()
+    cancelled = order(bank, alice, COPPER, 9, 1)
+    bank.run(cancel_order, alice, cancelled)
+    done = await bank.request(alice, spawn, (DIAMOND, 1))
+    bank.run(confirm_withdrawal, spawn, done, as_items([(DIAMOND, 1)]))
+    pending = await bank.request(alice, spawn, (DIAMOND, 1))
+    waiting = order(bank, alice, COPPER, 9, 1)
+
+    assert bank.run(delete_old_records) == 0
+    # A cutoff in the future makes everything count as old
+    assert bank.run(delete_old_records, days=-1) == 2
+    assert statuses(bank, alice) == {filled: OrderStatus.ready, waiting: OrderStatus.open}
+    assert bank.pending() == [pending]
+
+
+async def test_cleanup_after_collecting(bank, alice, filled):
+    spawn = bank.terminal()
+    bank.run(confirm_withdrawal, spawn, await collect(bank, alice, spawn), as_items([(DIAMOND, 10)]))
+    assert bank.run(delete_old_records, days=-1) == 2
+    assert bank.balance(alice) == 600
+
+
+def test_database_size(bank):
+    assert bank.run(database_size_mb) > 0

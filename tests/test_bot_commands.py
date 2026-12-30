@@ -5,6 +5,7 @@ import pytest
 
 from app.routes import ws
 from app.ws.manager import manager
+from app.services.terminals import start_deposit
 from bot import main as bot
 from scenarios import DIAMOND, GOLD, IRON, as_items
 
@@ -89,3 +90,76 @@ async def test_deposit_preview(bank, alice, monkeypatch):
     [sent] = channel.sent
     assert sent.embed.description == "**Iron** (10 ingots, 5 nuggets): **$10.55**"
     sent.view.stop()
+
+
+# ── Purchase orders ──────────────────────────────────────────────────────────
+
+@pytest.fixture
+def dms(monkeypatch):
+    sent = []
+
+    async def notify(discord_id, text=None, embed=None):
+        sent.append((discord_id, text))
+
+    monkeypatch.setattr(bot, "notify", notify)
+    monkeypatch.setattr(ws, "notify", notify)
+    return sent
+
+
+async def test_order_from_placing_to_collecting(bank, alice, dms):
+    interaction = FakeInteraction(alice)
+    await bot.order_cmd.callback(interaction, material(IRON), 1500, "$1,500")
+    assert "1,500 ingots" in interaction.sent[-1].embed.description
+    await bot.orders_cmd.callback(interaction)
+    assert "waiting for stock, 0 ahead of you" in interaction.sent[-1].embed.description
+
+    # It's blocked from withdrawing until then
+    spawn = bank.terminal()
+    manager.claim(spawn, alice, 1)
+    await bot.withdraw_cmd.callback(interaction, spawn, material(IRON), 1)
+    assert "open purchase order" in interaction.sent[-1].text
+
+    # A deposit at a terminal brings enough iron, and alice earns enough to pay
+    deposit = bank.run(start_deposit, alice, spawn)
+    await ws.handle_terminal_message(spawn, {"type": "deposit_complete", "payload": {
+        "key": "k", "deposit_id": deposit, "items": as_items([(IRON, 4500)]),
+    }})
+    assert bank.balance(alice) == 0
+    assert dms[-1][0] == alice and "filled" in dms[-1][1]
+
+    await bot.collect_cmd.callback(interaction, spawn)
+    assert "1,500 ingots" in interaction.sent[-1].text
+    [withdrawal] = bank.pending()
+    await ws.handle_terminal_message(spawn, {"type": "dispense_failed", "payload": {
+        "key": "k", "withdrawal_id": withdrawal, "items": {}, "reason": "the barrel is too full",
+    }})
+    assert "still yours" in dms[-1][1]
+    await bot.zz_bank_supply.callback(interaction, ephemeral=True)
+    assert "1,500 ingots held for orders" in fields(interaction.sent[-1].embed)["Iron"]
+
+
+async def test_order_bad_input_and_cancelling(bank, alice, dms):
+    interaction = FakeInteraction(alice)
+    for maximum in ("lots", "NaN", "Infinity"):
+        await bot.order_cmd.callback(interaction, material(IRON), 1, maximum)
+        assert "Invalid" in interaction.sent[-1].text
+    await bot.order_cmd.callback(interaction, material(GOLD), 1, "1")
+    await bot.cancel_order_cmd.callback(interaction, 1)
+    assert "cancelled" in interaction.sent[-1].text
+    await bot.orders_cmd.callback(interaction)
+    assert "no purchase orders" in interaction.sent[-1].text
+
+
+async def test_commands_trigger_filling(bank, alice, dms):
+    await bot.order_cmd.callback(FakeInteraction(alice), material(DIAMOND), 1, "25")
+    await bot.on_app_command_completion(None, None)
+    assert "filled" in dms[0][1]
+
+
+async def test_stale_refunds_tell_players(bank, alice, dms, monkeypatch):
+    await bank.request(alice, bank.terminal(), (IRON, 9))
+    original = bot.fail_stale_withdrawals
+    monkeypatch.setattr(bot, "fail_stale_withdrawals", lambda s: original(s, older_than_minutes=-1))
+    interaction = FakeInteraction(alice)
+    await bot.zz_refund_stale_withdrawals.callback(interaction)
+    assert dms == [(alice, "Your withdrawal request **#1** timed out. $1.00 was refunded.")]

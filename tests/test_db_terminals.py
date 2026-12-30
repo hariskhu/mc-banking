@@ -217,7 +217,7 @@ async def test_full_dispense_refunds_nothing(bank, alice):
     spawn = bank.terminal()
     withdrawal = await bank.request(alice, spawn, (IRON, 45))
     result = bank.run(confirm_withdrawal, spawn, withdrawal, as_items([(IRON, 45)]))
-    assert result == (alice, 0)
+    assert result == {"discord_id": alice, "refund": 0, "order_to_collect": None}
     assert (bank.balance(alice), bank.pending()) == (995, [])
 
 
@@ -225,7 +225,7 @@ async def test_partial_dispense_refunds_what_is_missing(bank, alice):
     spawn, before = bank.terminal(), bank.supply(IRON)
     withdrawal = await bank.request(alice, spawn, (IRON, 45), (DIAMOND, 2))
     diamonds_cost = 995 - bank.balance(alice)
-    _, refund = bank.run(confirm_withdrawal, spawn, withdrawal, as_items([(DIAMOND, 2), (IRON, 18)]))
+    refund = bank.run(confirm_withdrawal, spawn, withdrawal, as_items([(DIAMOND, 2), (IRON, 18)]))["refund"]
     assert abs(refund - 3) <= D("0.01")
     assert bank.balance(alice) == 995 - diamonds_cost + refund
     assert bank.supply(IRON) == before - 18

@@ -16,24 +16,26 @@ Each phase is its own commit with tests, and can start in a fresh session. First
 - **Less launch rush:** cap prices at 2x base (was 5x) and lower elasticity from 0.5 to 0.35. The first 200 gold into an empty vault pays $2,000; last season's curve would pay about $4,300 at these bases and targets.
 - Fix the bug that prices items at $0 when the vault is nearly empty, and make seeding update existing rows.
 
-## Phase 3: Purchase orders
-- `/order material quantity max_total`, `/orders` and `/cancel_order`. The maximum is held from the balance when ordering, so a fill can't bounce.
+## Phase 3: Purchase orders (done)
+- `/order material quantity max_total`, `/orders` and `/cancel_order`. No money is held: players with open orders can still spend in guild shops and transfer money, but can't use `/withdraw` until the order fills or they cancel.
 - After every deposit or refund, check that material's orders oldest first. Fill each one that has enough stock and costs no more than its maximum, otherwise try the next. No partial fills.
-- A fill charges the actual cost, returns the rest, reserves the items and DMs the player, who runs `/collect` at a bank terminal.
+- If the player can't afford a fill, it's skipped, they get one DM, and they keep their place in line.
+- A fill charges the actual cost, reserves the items and DMs the player, who runs `/collect` at a bank terminal. Anything not dispensed stays reserved for them.
 - Iron's price never moves, so iron orders under $1 per ingot are rejected and the rest simply wait for stock.
 
 ## Phase 4: Guild shops
 - Officers and captains use `/shop_create` (name, location; token sent by DM), `/shop_add` (item ID, quantity, price) and `/shop_remove`. This reuses the existing shop terminal and listing tables.
 - New `terminals/shop/shop_terminal.lua` pulls from any attached barrel, chest or item vault, reports stock, shows listings and dispenses into a separate output barrel.
 - Buyers claim the shop and use `/buy`. The money is held, then goes to the guild treasury once the shop confirms dispensing, or is refunded if it fails. `/find_item` lists price, stock and location.
+- Buying from a shop must stay allowed with open purchase orders. Call `fill_orders()` after anything outside a slash command that changes supply or balances.
 - Guilds control their own computers, so a shop could lie about dispensing. The server sets prices and logs every sale, so a dishonest shop can cheat a buyer but can't create money.
 
 ## Storage (Neon's 1 GB limit)
 - **Expected use:** about 10 MB for the season, assuming 50 players making 50 transactions a day for 14 days at roughly 300 bytes each. Paying for storage shouldn't be necessary.
 - **Keep shop stock in memory**, not in the database. Shops report it often, so saving every update would be the main source of bloat. After a bot restart, shops resend it when they reconnect.
-- **Clean up daily:** delete finished withdrawals and closed orders after 7 days. Pending withdrawals, open orders and uncollected items are never deleted.
+- **Clean up daily (done):** delete finished withdrawals and closed orders after 7 days. Pending withdrawals, open orders and uncollected items are never deleted.
 - **Keep all transactions for the season**, since they're the money record. Export them locally when it ends, then clear the database.
-- Add the database size to an admin command, so growth is visible early.
+- `zz_bank_supply` shows the database size, so growth is visible early.
 
 ## Phase 5: Railway move and live testing (after all features are in)
 - AWS scripts and the systemd service are already removed from the repo.

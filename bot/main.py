@@ -3,6 +3,7 @@ import discord
 import logging
 import sys
 from discord import app_commands
+from discord.ext import tasks
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 from dotenv import load_dotenv
 from app.database import SessionLocal
@@ -66,8 +67,19 @@ from app.services.terminals import (
     get_all_terminals,
     get_pending_withdrawals,
     refund_pending_withdrawal,
+    check_no_open_orders,
     fail_stale_withdrawals,
 )
+from app.models.purchase_order import OrderStatus
+from app.services.orders import (
+    cancel_order,
+    collect_order,
+    fill_open_orders,
+    get_orders,
+    get_reserved,
+    place_order,
+)
+from app.services.maintenance import database_size_mb, delete_old_records
 from app.models.pending_withdrawal import PendingWithdrawal, WithdrawalStatus
 from bot.cogs.ui.terminal_views import DepositConfirmView, WithdrawalConfirmView
 
@@ -116,6 +128,48 @@ async def on_interaction(interaction: discord.Interaction):
             f"Slash Command '/{interaction.data['name']}' "
             f"used by {interaction.user} (ID: {interaction.user.id}){arg_string}"
         )
+
+
+async def notify(discord_id: str, text: str | None = None, embed: discord.Embed | None = None):
+    """DMs a player. Never raises, since money has already moved by the time this is called."""
+    try:
+        user = await client.fetch_user(int(discord_id))
+        await user.send(text, embed=embed)
+    except Exception as e:
+        logger.warning(f"Could not DM {discord_id}: {e}")
+
+
+async def fill_orders():
+    """Fills any purchase orders that can be, and tells their owners.
+
+    Runs whenever supply or balances may have changed. Never raises, since it follows other work.
+    """
+    try:
+        with SessionLocal() as session:
+            events = fill_open_orders(session)
+    except Exception:
+        logger.exception("Could not fill purchase orders")
+        return
+
+    for e in events:
+        if e.filled:
+            await notify(
+                e.discord_id,
+                f"Order **#{e.order_id}** filled! **{e.description}** for **${e.cost:,.2f}**. "
+                f"Claim a bank terminal and use `/collect` to pick it up.",
+            )
+        else:
+            await notify(
+                e.discord_id,
+                f"Order **#{e.order_id}** is within your price, but you can't afford it yet. "
+                f"**{e.description}** costs **${e.cost:,.2f}** right now. You're keeping your place in line.",
+            )
+
+
+@client.event
+async def on_app_command_completion(interaction: discord.Interaction, command):
+    # Any command may have changed a balance, and checking is one small query when nothing is open
+    await fill_orders()
 
 
 def is_admin(interaction: discord.Interaction) -> bool:
@@ -1165,7 +1219,9 @@ async def zz_bank_supply(interaction: discord.Interaction, ephemeral: bool = Fal
 
     with SessionLocal() as session:
         try:
-            rates = get_all_spot_prices(session)
+            rates    = get_all_spot_prices(session)
+            reserved = get_reserved(session)
+            size_mb  = database_size_mb(session)
         except ValueError as e:
             await interaction.followup.send(str(e), ephemeral=ephemeral)
             return
@@ -1182,15 +1238,21 @@ async def zz_bank_supply(interaction: discord.Interaction, ephemeral: bool = Fal
         bar = "█" * bar_filled + ("░" * (10 - bar_filled) if not oversupply else "")
         supply_str = f"{r['current_supply'] // r['units_per_ingot']:,} / {r['ideal_supply'] // r['units_per_ingot']:,}"
 
+        held = reserved.get(r["mc_id"], 0)
+        held_str = f"+ {format_amount(held, r['units_per_ingot'])} held for orders\n" if held else ""
+
         embed.add_field(
             name=r["name"],
             value=(
                 f"`{bar}` {supply_pct:.1f}%{'  ⚠️ OVERSUPPLIED' if oversupply else ''}\n"
                 f"{supply_str}\n"
+                f"{held_str}"
                 f"Spot: **${r['spot_price']:,.2f}**"
             ),
             inline=True,
         )
+
+    embed.set_footer(text=f"Database size: {size_mb:.1f} MB")
 
     if ephemeral:
         await interaction.followup.send(embed=embed, ephemeral=True)
@@ -1311,6 +1373,7 @@ async def withdraw_cmd(
 
     with SessionLocal() as session:
         try:
+            check_no_open_orders(session, discord_id)
             mat   = get_material(session, material.value)
             units = quantity * mat.units_per_ingot
             mat_name = mat.name
@@ -1351,6 +1414,122 @@ async def withdraw_cmd(
 
 
 # Admin commands
+# -------- PURCHASE ORDERS --------
+
+@tree.command(name="order", description="Buy a material automatically once it's cheap enough")
+@app_commands.describe(
+    quantity="Ingots (or diamonds) to buy",
+    max_total="The most you'll pay for the whole order",
+)
+@app_commands.choices(material=material_choices)
+async def order_cmd(
+    interaction: discord.Interaction,
+    material: app_commands.Choice[str],
+    quantity: int,
+    max_total: str,
+):
+    await interaction.response.defer()
+    discord_id = str(interaction.user.id)
+
+    try:
+        maximum = Decimal(max_total.replace("$", "").replace(",", "")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if not maximum.is_finite():
+            raise InvalidOperation
+    except InvalidOperation:
+        await interaction.followup.send("Invalid maximum price.")
+        return
+
+    with SessionLocal() as session:
+        try:
+            units    = quantity * get_material(session, material.value).units_per_ingot
+            order_id = place_order(session, discord_id, material.value, units, maximum)
+            [order]  = [o for o in get_orders(session, discord_id) if o["id"] == order_id]
+        except ValueError as e:
+            await interaction.followup.send(str(e))
+            return
+
+    embed = discord.Embed(
+        title=f"📝 Order #{order_id} Placed",
+        description=(
+            f"**{order['description']}** for at most **${maximum:,.2f}**.\n\n"
+            f"You'll be charged when it fills, and sent a DM. Until then your money is yours to spend, "
+            f"but you can't use `/withdraw` unless you cancel the order."
+        ),
+        color=discord.Color.blue(),
+    )
+    embed.set_footer(text=f"Orders ahead of you for this material: {order['ahead']}")
+    await interaction.followup.send(embed=embed)
+    # on_app_command_completion fills it right away if it already can be
+
+
+@tree.command(name="orders", description="View your purchase orders")
+async def orders_cmd(interaction: discord.Interaction):
+    await interaction.response.defer()
+
+    with SessionLocal() as session:
+        orders = get_orders(session, str(interaction.user.id))
+
+    if not orders:
+        await interaction.followup.send("You have no purchase orders.")
+        return
+
+    lines = []
+    for o in orders:
+        if o["status"] == OrderStatus.open:
+            state = f"up to ${o['max_total']:,.2f}, waiting for {o['waiting_for']}, {o['ahead']} ahead of you"
+        elif o["status"] == OrderStatus.ready:
+            state = "✅ ready to `/collect`"
+        else:
+            state = "being dispensed"
+        lines.append(f"**#{o['id']}** {o['description']}: {state}")
+
+    await interaction.followup.send(embed=discord.Embed(
+        title="📝 Your Orders",
+        description="\n".join(lines),
+        color=discord.Color.blue(),
+    ))
+
+
+@tree.command(name="cancel_order", description="Cancel an open purchase order")
+@app_commands.describe(order_id="The order's number, from /orders")
+async def cancel_order_cmd(interaction: discord.Interaction, order_id: int):
+    await interaction.response.defer()
+
+    with SessionLocal() as session:
+        try:
+            cancel_order(session, str(interaction.user.id), order_id)
+        except ValueError as e:
+            await interaction.followup.send(str(e))
+            return
+    await interaction.followup.send(f"Order **#{order_id}** cancelled.")
+
+
+@tree.command(name="collect", description="Collect a filled purchase order from a bank terminal")
+@app_commands.describe(
+    terminal_id="ID of the bank terminal you've claimed",
+    order_id="Which order to collect (default: your oldest)",
+)
+async def collect_cmd(interaction: discord.Interaction, terminal_id: int, order_id: int | None = None):
+    await interaction.response.defer()
+    discord_id = str(interaction.user.id)
+
+    if manager.get_claimant(terminal_id) != discord_id:
+        await interaction.followup.send(
+            "You must claim this terminal first with `/claim_terminal` before collecting."
+        )
+        return
+
+    with SessionLocal() as session:
+        try:
+            description = await collect_order(session, discord_id, terminal_id, order_id)
+        except ValueError as e:
+            await interaction.followup.send(str(e))
+            return
+
+    manager.release_claim(terminal_id, discord_id)
+    await interaction.followup.send(f"Dispensing **{description}**. Collect it from the terminal barrel.")
+
+
 @tree.command(name="zz_pending_withdrawals", description="[ADMIN] View all pending withdrawals")
 @app_commands.check(is_admin)
 async def zz_pending_withdrawals(interaction: discord.Interaction):
@@ -1377,6 +1556,12 @@ async def zz_pending_withdrawals(interaction: discord.Interaction):
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
+def _refund_result(withdrawal: PendingWithdrawal) -> str:
+    if withdrawal.order_id:
+        return f"Order #{withdrawal.order_id} is ready to `/collect` again."
+    return f"${withdrawal.cost:,.2f} was refunded."
+
+
 @tree.command(name="zz_refund_withdrawal", description="[ADMIN] Refund a specific pending withdrawal")
 @app_commands.describe(withdrawal_id="ID of the pending withdrawal to refund")
 @app_commands.check(is_admin)
@@ -1387,14 +1572,14 @@ async def zz_refund_withdrawal(interaction: discord.Interaction, withdrawal_id: 
         try:
             withdrawal = refund_pending_withdrawal(session, withdrawal_id)
             await interaction.followup.send(
-                f"Withdrawal **#{withdrawal_id}** refunded to <@{withdrawal.discord_id}>."
+                f"Withdrawal **#{withdrawal_id}** by <@{withdrawal.discord_id}> undone. {_refund_result(withdrawal)}"
             )
             try:
                 user = await interaction.client.fetch_user(int(withdrawal.discord_id))
                 if user:
                     await user.send(
-                        f"Your withdrawal request **#{withdrawal_id}** could not be completed "
-                        f"and has been refunded to your account."
+                        f"Your withdrawal request **#{withdrawal_id}** could not be completed. "
+                        f"{_refund_result(withdrawal)}"
                     )
             except discord.Forbidden:
                 pass
@@ -1408,7 +1593,10 @@ async def zz_refund_stale_withdrawals(interaction: discord.Interaction):
     await interaction.response.defer()
 
     with SessionLocal() as session:
-        refunded = fail_stale_withdrawals(session)
+        refunded = [
+            (w.discord_id, f"Your withdrawal request **#{w.id}** timed out. {_refund_result(w)}")
+            for w in fail_stale_withdrawals(session)
+        ]
 
     if not refunded:
         await interaction.followup.send("No stale withdrawals to refund.")
@@ -1417,15 +1605,8 @@ async def zz_refund_stale_withdrawals(interaction: discord.Interaction):
     await interaction.followup.send(
         f"Refunded **{len(refunded)}** stale withdrawal{'s' if len(refunded) != 1 else ''}."
     )
-    for w in refunded:
-        try:
-            user = await interaction.client.fetch_user(int(w.discord_id))
-            if user:
-                await user.send(
-                    f"Your withdrawal request **#{w.id}** timed out and has been refunded."
-                )
-        except discord.Forbidden:
-            pass
+    for discord_id, text in refunded:
+        await notify(discord_id, text)
 
 
 @tree.command(name="zz_create_terminal", description="[ADMIN] Create a new terminal")
@@ -1550,6 +1731,18 @@ async def on_ready():
     tree.copy_global_to(guild=GUILD)
     await tree.sync(guild=GUILD)
     logger.info(f"Logged in as {client.user}")
+    if not daily_cleanup.is_running():
+        daily_cleanup.start()
+    await fill_orders()
+
+@tasks.loop(hours=24)
+async def daily_cleanup():
+    try:
+        with SessionLocal() as session:
+            deleted = delete_old_records(session)
+        logger.info(f"Daily cleanup deleted {deleted} old records")
+    except Exception:
+        logger.exception("Daily cleanup failed")
 
 async def start():
     await client.start(DISCORD_TOKEN)

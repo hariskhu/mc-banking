@@ -2,7 +2,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query
 from app.database import SessionLocal
 from app.models.terminal import Terminal
 from app.ws.manager import manager
-from bot.main import client
+from bot.main import client, fill_orders, notify
 from bot.cogs.ui.terminal_views import DepositConfirmView
 from app.services.terminals import AlreadySettled, complete_deposit, confirm_withdrawal
 from app.services.materials import format_amount, get_material, quote_deposit
@@ -136,14 +136,14 @@ async def handle_dispense_report(terminal_id: int, payload: dict):
     """The terminal finished dispensing. It repeats this report until it's acknowledged."""
     withdrawal_id = payload.get("withdrawal_id")
     reason        = payload.get("reason") or "the terminal couldn't dispense everything"
-    discord_id, refund = None, Decimal("0")
+    result        = None
 
     try:
         with SessionLocal() as session:
-            discord_id, refund = confirm_withdrawal(
+            result = confirm_withdrawal(
                 session, terminal_id, withdrawal_id, _item_list(payload)
             )
-        logger.info(f"Withdrawal {withdrawal_id} settled by terminal {terminal_id}, refunded ${refund}")
+        logger.info(f"Withdrawal {withdrawal_id} settled by terminal {terminal_id}, refunded ${result['refund']}")
     except AlreadySettled as e:
         logger.warning(f"Dispense report for withdrawal {withdrawal_id} ignored: {e}. Payload: {payload}")
     except Exception:
@@ -153,11 +153,20 @@ async def handle_dispense_report(terminal_id: int, payload: dict):
     await manager.send(terminal_id, {"type": "ack", "payload": {"key": payload.get("key")}})
     await manager.finish_transaction(terminal_id)
 
-    if refund:
+    if not result:
+        return
+    if result["refund"]:
         await notify(
-            discord_id,
+            result["discord_id"],
             f"Part or all of withdrawal **#{withdrawal_id}** wasn't dispensed: {reason}. "
-            f"**${refund:,.2f}** has been refunded.",
+            f"**${result['refund']:,.2f}** has been refunded.",
+        )
+        await fill_orders()  # the items went back into supply
+    if result["order_to_collect"]:
+        await notify(
+            result["discord_id"],
+            f"Part or all of order **#{result['order_to_collect']}** wasn't dispensed: {reason}. "
+            f"The rest is still yours. Use `/collect` to try again.",
         )
 
 
@@ -202,6 +211,11 @@ async def handle_deposit_complete(terminal_id: int, payload: dict):
             color=discord_lib.Color.red(),
         )
 
+    await _show_deposit_result(deposit_id, result["discord_id"], embed)
+    await fill_orders()
+
+
+async def _show_deposit_result(deposit_id: int, discord_id: str, embed: discord_lib.Embed):
     message = manager.deposit_messages.pop(deposit_id, None)
     if message:
         try:
@@ -209,19 +223,10 @@ async def handle_deposit_complete(terminal_id: int, payload: dict):
             return
         except discord_lib.HTTPException as e:
             logger.warning(f"Could not update the message for deposit {deposit_id}: {e}")
-    await notify(result["discord_id"], embed=embed)
+    await notify(discord_id, embed=embed)
 
 
 def _item_list(payload: dict) -> list[dict]:
     # An empty Lua table arrives as {} rather than []
     items = payload.get("items")
     return items if isinstance(items, list) else []
-
-
-async def notify(discord_id: str, text: str | None = None, embed: discord_lib.Embed | None = None):
-    """DMs a player. Never raises, since money has already moved by the time this is called."""
-    try:
-        user = await client.fetch_user(int(discord_id))
-        await user.send(text, embed=embed)
-    except Exception as e:
-        logger.warning(f"Could not DM {discord_id}: {e}")

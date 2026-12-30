@@ -5,13 +5,14 @@ import math
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_DOWN
 from sqlalchemy.orm import Session
-from sqlalchemy import select
+from sqlalchemy import func, select
 from app.models.transaction import Transaction, TransactionType
 from app.models.terminal import Terminal, TerminalType, ShopListing, BuybackListing, ServiceListing, ServiceSide
 from app.models.guild import Guild
 from app.models.pending_withdrawal import PendingWithdrawal, WithdrawalStatus
 from app.ws.manager import manager
 from app.models.material import Material
+from app.models.purchase_order import OrderStatus, PurchaseOrder
 from app.models.pending_deposit import PendingDeposit, DepositStatus
 from app.services.banking import _get_player_account
 from app.services.materials import charge_withdrawal, credit_deposit
@@ -269,12 +270,11 @@ def slots_needed_for_withdrawal(mc_id: str, quantity: int) -> int:
     return slots
 
 # -------- BANK TERMINALS --------
-async def request_withdrawal(
-    session: Session,
-    discord_id: str,
-    terminal_id: int,
-    items: list[dict],
-) -> PendingWithdrawal:
+BARREL_SLOTS = 27
+
+
+def check_bank_terminal(session: Session, terminal_id: int):
+    """Raises unless items can be dispensed there right now."""
     terminal = _get_terminal(session, terminal_id)
     if terminal.type != TerminalType.bank:
         raise ValueError("Withdrawals can only be made at bank terminals")
@@ -283,16 +283,36 @@ async def request_withdrawal(
     if not manager.is_connected(terminal_id):
         raise ValueError("This terminal is not currently online")
 
-    # Check barrel capacity via the terminal connection
-    # We estimate slots needed on the backend as a sanity check
+
+def check_no_open_orders(session: Session, discord_id: str):
+    """Players with an open purchase order can't also withdraw directly."""
+    if session.scalar(
+        select(PurchaseOrder.id)
+        .where(PurchaseOrder.discord_id == discord_id, PurchaseOrder.status == OrderStatus.open)
+        .limit(1)
+    ):
+        raise ValueError(
+            "You can't withdraw while you have an open purchase order. "
+            "See `/orders`, or use `/cancel_order` first."
+        )
+
+
+async def request_withdrawal(
+    session: Session,
+    discord_id: str,
+    terminal_id: int,
+    items: list[dict],
+) -> PendingWithdrawal:
+    check_bank_terminal(session, terminal_id)
+    check_no_open_orders(session, discord_id)
+
     total_slots = sum(
         slots_needed_for_withdrawal(item["mc_id"], item["quantity"])
         for item in items
     )
-
-    if total_slots > 27:
+    if total_slots > BARREL_SLOTS:
         raise ValueError(
-            f"Withdrawal requires {total_slots} barrel slots but a barrel only has 27. "
+            f"Withdrawal requires {total_slots} barrel slots but a barrel only has {BARREL_SLOTS}. "
             f"Try withdrawing in smaller amounts."
         )
 
@@ -310,19 +330,26 @@ async def request_withdrawal(
     )
     session.add(withdrawal)
     session.commit()
+    await send_dispense(withdrawal)
+    return withdrawal
 
-    conn = manager.connections.get(terminal_id)
-    conn.in_transaction = True
+
+async def send_dispense(withdrawal: PendingWithdrawal):
+    terminal_id = withdrawal.terminal_id
+    if conn := manager.connections.get(terminal_id):
+        conn.in_transaction = True
     await manager.send(terminal_id, {
         "type": "dispense",
         "payload": {
             "withdrawal_id": withdrawal.id,
-            "discord_id": discord_id,
-            "items": items,
+            "discord_id": withdrawal.discord_id,
+            "items": [
+                {"mc_id": item["mc_id"], "quantity": item["quantity"]}
+                for item in json.loads(withdrawal.items)
+            ],
         },
     })
 
-    return withdrawal
 
 def get_pending_withdrawals(session: Session, terminal_id: int | None = None) -> list[PendingWithdrawal]:
     stmt = select(PendingWithdrawal).where(PendingWithdrawal.status == WithdrawalStatus.pending)
@@ -342,7 +369,14 @@ def _get_pending_withdrawal(session: Session, withdrawal_id: int) -> PendingWith
 
 
 def _settle(session: Session, withdrawal: PendingWithdrawal, dispensed: dict[str, int]) -> Decimal:
-    """Closes the withdrawal, returning undispensed items to supply and what they cost to the player."""
+    """Closes the withdrawal, returning undispensed items to supply and what they cost to the player.
+
+    Undispensed items from a purchase order stay set aside instead, so it can be collected again.
+    """
+    order = (
+        session.get(PurchaseOrder, withdrawal.order_id, with_for_update=True)
+        if withdrawal.order_id else None
+    )
     requested     = json.loads(withdrawal.items)
     total_value   = Decimal("0")
     missing_value = Decimal("0")
@@ -361,14 +395,22 @@ def _settle(session: Session, withdrawal: PendingWithdrawal, dispensed: dict[str
         total_value += cost
         if arrived:
             all_missing = False
-        if missing:
+        if missing and not order:
             missing_value += cost * missing / quantity
             material = session.scalar(
                 select(Material).where(Material.mc_id == item["mc_id"]).with_for_update()
             )
             material.current_supply += missing
 
-    if all_missing:
+    if order:
+        refund = Decimal("0")
+        order.uncollected = missing  # orders are for a single material
+        if missing:
+            order.status = OrderStatus.ready
+        else:
+            order.status    = OrderStatus.collected
+            order.closed_at = func.now()
+    elif all_missing:
         refund = withdrawal.cost
     elif missing_value:
         refund = (withdrawal.cost * missing_value / total_value).quantize(Decimal("0.01"), ROUND_DOWN)
@@ -401,16 +443,22 @@ def refund_pending_withdrawal(session: Session, withdrawal_id: int) -> PendingWi
 
 def confirm_withdrawal(
     session: Session, terminal_id: int, withdrawal_id: int, items: list[dict]
-) -> tuple[str, Decimal]:
+) -> dict:
     """Settles a withdrawal from what the terminal says it dispensed.
 
-    Returns the player's Discord ID and the refund for anything missing.
+    Returns the player's Discord ID, the refund for anything missing, and the purchase order that's
+    ready to collect again, if any.
     """
     withdrawal = _get_pending_withdrawal(session, withdrawal_id)
     if withdrawal.terminal_id != terminal_id:
         raise AlreadySettled("Withdrawal belongs to another terminal")
     refund = _settle(session, withdrawal, _count_items(items))
-    return withdrawal.discord_id, refund
+    order = session.get(PurchaseOrder, withdrawal.order_id) if withdrawal.order_id else None
+    return {
+        "discord_id": withdrawal.discord_id,
+        "refund": refund,
+        "order_to_collect": order.id if order and order.status == OrderStatus.ready else None,
+    }
 
 
 def _count_items(items: list[dict]) -> dict[str, int]:
