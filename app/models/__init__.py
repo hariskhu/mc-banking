@@ -4,3 +4,4 @@ from app.models.prediction import Prediction, PredictionBet
 from app.models.material import Material
 from app.models.terminal import Terminal, ShopListing, BuybackListing, ServiceListing
 from app.models.pending_withdrawal import PendingWithdrawal
+from app.models.pending_deposit import PendingDeposit

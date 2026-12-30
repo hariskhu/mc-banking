@@ -1,7 +1,7 @@
 from decimal import Decimal
 from sqlalchemy.orm import Session
 from sqlalchemy import select
-from app.models.account import Account, AccountType
+from app.models.account import Account
 from app.models.player import Player
 from app.models.guild import Guild, GuildMember, GuildRole
 from app.models.transaction import Transaction, TransactionType
@@ -24,11 +24,8 @@ def _get_player_account(session: Session, discord_id: str) -> Account:
     """Locked — use for any read-then-write operation."""
     account = session.scalar(
         select(Account)
-        .join(Player, Player.id == Account.owner_id)
-        .where(
-            Player.discord_id == discord_id,
-            Account.owner_type == AccountType.player,
-        )
+        .join(Player, Player.id == Account.player_id)
+        .where(Player.discord_id == discord_id)
         .with_for_update()
     )
     if not account:
@@ -40,11 +37,8 @@ def _get_player_account_readonly(session: Session, discord_id: str) -> Account:
     """Unlocked, use for balance checks and history only."""
     account = session.scalar(
         select(Account)
-        .join(Player, Player.id == Account.owner_id)
-        .where(
-            Player.discord_id == discord_id,
-            Account.owner_type == AccountType.player,
-        )
+        .join(Player, Player.id == Account.player_id)
+        .where(Player.discord_id == discord_id)
     )
     if not account:
         raise ValueError(f"No player account found for Discord user {discord_id}")
@@ -55,11 +49,8 @@ def _get_guild_account(session: Session, player_id: int) -> Account:
     """Locked, use for any read-then-write operation."""
     account = session.scalar(
         select(Account)
-        .join(GuildMember, GuildMember.guild_id == Account.owner_id)
-        .where(
-            GuildMember.player_id == player_id,
-            Account.owner_type == AccountType.guild,
-        )
+        .join(GuildMember, GuildMember.guild_id == Account.guild_id)
+        .where(GuildMember.player_id == player_id)
         .with_for_update()
     )
     if not account:
@@ -81,8 +72,7 @@ def register_player(session: Session, discord_id: str, mc_username: str | None =
     session.flush()
 
     session.add(Account(
-        owner_type=AccountType.player,
-        owner_id=player.id,
+        player_id=player.id,
         balance=Decimal("0.00"),
     ))
     session.commit()
@@ -115,11 +105,8 @@ def get_guild_bal(session: Session, discord_id: str) -> Decimal:
     player_id = _get_player_id(session, discord_id)
     account = session.scalar(
         select(Account)
-        .join(GuildMember, GuildMember.guild_id == Account.owner_id)
-        .where(
-            GuildMember.player_id == player_id,
-            Account.owner_type == AccountType.guild,
-        )
+        .join(GuildMember, GuildMember.guild_id == Account.guild_id)
+        .where(GuildMember.player_id == player_id)
     )
     if not account:
         raise ValueError("You are not in a guild")
@@ -143,16 +130,13 @@ def player_transfer(
     from_id = _get_player_id(session, from_discord_id)
     to_id = _get_player_id(session, to_discord_id)
 
-    # Lock in consistent order
-    first_id = min(from_id, to_id)
-    second_id = max(from_id, to_id)
-
-    # Load both with locks
+    # Load both with locks, in a consistent order
     accounts = {
-        acc.owner_id: acc
+        acc.player_id: acc
         for acc in session.scalars(
             select(Account)
-            .where(Account.owner_id.in_([first_id, second_id]))
+            .where(Account.player_id.in_([from_id, to_id]))
+            .order_by(Account.id)
             .with_for_update()
         ).all()
     }

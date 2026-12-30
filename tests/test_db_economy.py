@@ -28,8 +28,6 @@ ROOT = Path(__file__).parent.parent
 
 async def test_server_week(bank):
     """Money may only enter or leave through admin changes and the vault."""
-    # The guild below gets ID 1, the same as this player. They stay out of transfers because of
-    # the bug covered by test_transfer_reaches_the_player_not_a_guild_with_the_same_id.
     supplier = bank.player("supplier")
     alice, bob, carol = (bank.player(name) for name in ("alice", "bob", "carol"))
 

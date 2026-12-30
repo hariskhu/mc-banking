@@ -1,8 +1,11 @@
+import logging
 import discord
 from decimal import Decimal
 from app.database import SessionLocal
-from app.services.materials import process_deposit, process_withdrawal
+from app.services.terminals import cancel_deposit, start_deposit
 from app.ws.manager import manager
+
+logger = logging.getLogger(__name__)
 
 
 class DepositConfirmView(discord.ui.View):
@@ -32,43 +35,45 @@ class DepositConfirmView(discord.ui.View):
 
         await interaction.response.defer()
 
-        with SessionLocal() as session:
-            try:
-                result = process_deposit(session, self.discord_id, self.items)
-                await manager.send(self.terminal_id, {
-                    "type": "deposit_accepted",
-                    "payload": {
-                        "total": str(result["total"]),
-                        "breakdown": [
-                            {"material": b["material"], "quantity": b["quantity"], "value": str(b["value"])}
-                            for b in result["breakdown"]
-                        ],
-                    },
-                })
-                manager.release_claim(self.terminal_id, self.discord_id)
+        # Nothing is credited here. The terminal collects the items first and reports what it got,
+        # then handle_deposit_complete credits that and updates this message.
+        deposit_id = None
+        try:
+            with SessionLocal() as session:
+                deposit_id = start_deposit(session, self.discord_id, self.terminal_id)
 
-                await interaction.edit_original_response(
-                    embed=discord.Embed(
-                        title="✅ Deposit Confirmed",
-                        description=f"**${result['total']:,.2f}** has been credited to your account.",
-                        color=discord.Color.green(),
-                    ),
-                    view=None,
-                )
-            except Exception as e:
-                await manager.send(self.terminal_id, {
-                    "type": "deposit_rejected",
-                    "payload": {"reason": str(e)},
-                })
-                manager.release_claim(self.terminal_id, self.discord_id)
-                await interaction.edit_original_response(
-                    embed=discord.Embed(
-                        title="❌ Deposit Failed",
-                        description=str(e),
-                        color=discord.Color.red(),
-                    ),
-                    view=None,
-                )
+            await interaction.edit_original_response(
+                embed=discord.Embed(
+                    title="⏳ Collecting Items",
+                    description="The terminal is moving your items to the vault. You'll be paid for what it collects.",
+                    color=discord.Color.yellow(),
+                ),
+                view=None,
+            )
+            manager.deposit_messages[deposit_id] = interaction.message
+
+            if conn := manager.connections.get(self.terminal_id):
+                conn.in_transaction = True
+            await manager.send(self.terminal_id, {
+                "type": "deposit_accepted",
+                "payload": {"deposit_id": deposit_id, "discord_id": self.discord_id},
+            })
+        except Exception as e:
+            logger.exception(f"Deposit by {self.discord_id} at terminal {self.terminal_id} could not start")
+            manager.deposit_messages.pop(deposit_id, None)
+            if deposit_id is not None:
+                with SessionLocal() as session:
+                    cancel_deposit(session, deposit_id)
+            await interaction.edit_original_response(
+                embed=discord.Embed(
+                    title="❌ Deposit Failed",
+                    description=f"{e}\n\nYour items are still in the barrel.",
+                    color=discord.Color.red(),
+                ),
+                view=None,
+            )
+        finally:
+            manager.release_claim(self.terminal_id, self.discord_id)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger, emoji="✖️")
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -142,8 +147,6 @@ class WithdrawalConfirmView(discord.ui.View):
         await interaction.response.defer()
 
         if not manager.is_connected(self.terminal_id):
-            manager.release_claim(self.terminal_id, self.discord_id)
-            await manager.send(self.terminal_id, {"type": "claim_released", "payload": {}})
             await interaction.edit_original_response(
                 embed=discord.Embed(
                     title="❌ Terminal Offline",

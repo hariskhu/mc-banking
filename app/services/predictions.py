@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select, func
 from app.models.prediction import Prediction, PredictionBet, PredictionSide
 from app.models.player import Player
-from app.models.account import Account, AccountType
+from app.models.account import Account
 from app.models.transaction import Transaction, TransactionType
 from app.services.banking import _get_player_account, _get_player_id
 

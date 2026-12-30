@@ -2,7 +2,7 @@ from decimal import Decimal
 from sqlalchemy.orm import Session
 from sqlalchemy import select, update as sql_update
 from app.models.guild import Guild, GuildMember, GuildRole
-from app.models.account import Account, AccountType
+from app.models.account import Account
 from app.models.player import Player
 from app.models.transaction import Transaction
 
@@ -82,7 +82,7 @@ def create_guild(session: Session, name: str, captain_discord_id: str) -> Guild:
     session.add(guild)
     session.flush()
 
-    session.add(Account(owner_type=AccountType.guild, owner_id=guild.id, balance=Decimal("0")))
+    session.add(Account(guild_id=guild.id, balance=Decimal("0")))
     session.add(GuildMember(guild_id=guild.id, player_id=captain_id, role=GuildRole.captain))
     session.commit()
     return guild
@@ -163,8 +163,7 @@ def get_all_guilds(session: Session) -> list[tuple[Guild, Decimal]]:
     """Returns all guilds with their account balances, sorted by balance descending."""
     rows = session.execute(
         select(Guild, Account.balance)
-        .join(Account, Account.owner_id == Guild.id)
-        .where(Account.owner_type == AccountType.guild)
+        .join(Account, Account.guild_id == Guild.id)
         .order_by(Account.balance.desc())
     ).all()
     return rows
@@ -208,10 +207,7 @@ def disband_guild(session: Session, captain_discord_id: str) -> str:
     guild_name = guild.name
 
     guild_account = session.scalar(
-        select(Account).where(
-            Account.owner_type == AccountType.guild,
-            Account.owner_id == guild_id,
-        )
+        select(Account).where(Account.guild_id == guild_id)
     )
     if guild_account and guild_account.balance > 0:
         raise ValueError("Drain the guild account before disbanding")
@@ -235,6 +231,7 @@ def disband_guild(session: Session, captain_discord_id: str) -> str:
         )
         session.flush()
         session.delete(guild_account)
+        session.flush()
 
     session.delete(guild)
     session.commit()

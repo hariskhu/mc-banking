@@ -3,7 +3,7 @@ import json
 import logging
 import math
 from datetime import datetime, timezone, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_DOWN
 from sqlalchemy.orm import Session
 from sqlalchemy import select
 from app.models.transaction import Transaction, TransactionType
@@ -11,10 +11,17 @@ from app.models.terminal import Terminal, TerminalType, ShopListing, BuybackList
 from app.models.guild import Guild
 from app.models.pending_withdrawal import PendingWithdrawal, WithdrawalStatus
 from app.ws.manager import manager
-from app.services.materials import process_withdrawal
+from app.models.material import Material
+from app.models.pending_deposit import PendingDeposit, DepositStatus
+from app.services.banking import _get_player_account
+from app.services.materials import charge_withdrawal, credit_deposit
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+class AlreadySettled(ValueError):
+    """There's nothing pending to settle, so the terminal can stop reporting it."""
 
 
 def generate_token() -> str:
@@ -289,12 +296,16 @@ async def request_withdrawal(
             f"Try withdrawing in smaller amounts."
         )
 
-    process_withdrawal(session, discord_id, items)
-
+    # The charge and its record are saved together, so a crash can't take money without a trace
+    charge = charge_withdrawal(session, discord_id, items)
     withdrawal = PendingWithdrawal(
         discord_id=discord_id,
         terminal_id=terminal_id,
-        items=json.dumps(items),
+        items=json.dumps([
+            {"mc_id": item["mc_id"], "quantity": int(item["quantity"]), "cost": str(b["cost"])}
+            for item, b in zip(items, charge["breakdown"])
+        ]),
+        cost=charge["total_cost"],
         status=WithdrawalStatus.pending,
     )
     session.add(withdrawal)
@@ -305,6 +316,7 @@ async def request_withdrawal(
     await manager.send(terminal_id, {
         "type": "dispense",
         "payload": {
+            "withdrawal_id": withdrawal.id,
             "discord_id": discord_id,
             "items": items,
         },
@@ -319,56 +331,130 @@ def get_pending_withdrawals(session: Session, terminal_id: int | None = None) ->
     return session.scalars(stmt.order_by(PendingWithdrawal.created_at)).all()
 
 
-def refund_pending_withdrawal(session: Session, withdrawal_id: int) -> PendingWithdrawal:
-    withdrawal = session.get(PendingWithdrawal, withdrawal_id)
+def _get_pending_withdrawal(session: Session, withdrawal_id: int) -> PendingWithdrawal:
+    """Locked, so a withdrawal can't be confirmed and refunded at the same time."""
+    withdrawal = session.get(PendingWithdrawal, withdrawal_id, with_for_update=True)
     if not withdrawal:
-        raise ValueError("Pending withdrawal not found")
+        raise AlreadySettled("Pending withdrawal not found")
     if withdrawal.status != WithdrawalStatus.pending:
-        raise ValueError(f"Withdrawal is already {withdrawal.status.value}")
+        raise AlreadySettled(f"Withdrawal is already {withdrawal.status.value}")
+    return withdrawal
 
-    items = json.loads(withdrawal.items)
 
-    # Refund each item's cost back to the player
-    from app.services.materials import _get_player_account, _get_copper, _integrated_value
-    from app.models.material import Material
+def _settle(session: Session, withdrawal: PendingWithdrawal, dispensed: dict[str, int]) -> Decimal:
+    """Closes the withdrawal, returning undispensed items to supply and what they cost to the player."""
+    requested     = json.loads(withdrawal.items)
+    total_value   = Decimal("0")
+    missing_value = Decimal("0")
+    all_missing   = True
 
     account = _get_player_account(session, withdrawal.discord_id)
-    copper = _get_copper(session)
-    total_refund = Decimal("0")
 
-    for item in items:
-        mc_id = item["mc_id"]
-        quantity = int(item["quantity"])
+    for item in requested:
+        quantity = item["quantity"]
+        arrived  = min(max(dispensed.get(item["mc_id"], 0), 0), quantity)
+        # The same material can be listed twice, so use up what was dispensed
+        dispensed[item["mc_id"]] = dispensed.get(item["mc_id"], 0) - arrived
+        missing  = quantity - arrived
+        cost     = Decimal(item["cost"])
 
-        if mc_id == "create:copper_nugget":
-            refund = Decimal("0.01") * quantity
-        else:
+        total_value += cost
+        if arrived:
+            all_missing = False
+        if missing:
+            missing_value += cost * missing / quantity
             material = session.scalar(
-                select(Material).where(Material.mc_id == mc_id).with_for_update()
+                select(Material).where(Material.mc_id == item["mc_id"]).with_for_update()
             )
-            if material:
-                # Restore supply and calculate refund
-                material.current_supply += quantity
-                refund = _integrated_value(material, copper, quantity, withdrawing=False)
-            else:
-                refund = Decimal("0")
+            material.current_supply += missing
 
-        total_refund += refund
+    if all_missing:
+        refund = withdrawal.cost
+    elif missing_value:
+        refund = (withdrawal.cost * missing_value / total_value).quantize(Decimal("0.01"), ROUND_DOWN)
+    else:
+        refund = Decimal("0")
 
-    total_refund = total_refund.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    account.balance += total_refund
+    if refund:
+        account.balance += refund
+        session.add(Transaction(
+            from_account=None,
+            to_account=account.id,
+            amount=refund,
+            type=TransactionType.deposit,
+            note=f"Refund for {'failed' if all_missing else 'partial'} withdrawal #{withdrawal.id}",
+        ))
 
-    session.add(Transaction(
-        from_account=None,
-        to_account=account.id,
-        amount=total_refund,
-        type=TransactionType.deposit,
-        note=f"Refund for failed withdrawal #{withdrawal.id}",
-    ))
-
-    withdrawal.status = WithdrawalStatus.failed
+    withdrawal.status = WithdrawalStatus.failed if all_missing else WithdrawalStatus.confirmed
+    if not all_missing:
+        withdrawal.confirmed_at = datetime.now(timezone.utc)
     session.commit()
+    return refund
+
+
+def refund_pending_withdrawal(session: Session, withdrawal_id: int) -> PendingWithdrawal:
+    """Refunds exactly what was paid, whatever the price is now."""
+    withdrawal = _get_pending_withdrawal(session, withdrawal_id)
+    _settle(session, withdrawal, {})
     return withdrawal
+
+
+def confirm_withdrawal(
+    session: Session, terminal_id: int, withdrawal_id: int, items: list[dict]
+) -> tuple[str, Decimal]:
+    """Settles a withdrawal from what the terminal says it dispensed.
+
+    Returns the player's Discord ID and the refund for anything missing.
+    """
+    withdrawal = _get_pending_withdrawal(session, withdrawal_id)
+    if withdrawal.terminal_id != terminal_id:
+        raise AlreadySettled("Withdrawal belongs to another terminal")
+    refund = _settle(session, withdrawal, _count_items(items))
+    return withdrawal.discord_id, refund
+
+
+def _count_items(items: list[dict]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for item in items:
+        counts[item["mc_id"]] = counts.get(item["mc_id"], 0) + int(item["quantity"])
+    return counts
+
+
+# -------- DEPOSITS --------
+def start_deposit(session: Session, discord_id: str, terminal_id: int) -> int:
+    """Records that the player confirmed. Nothing is credited until complete_deposit."""
+    _get_player_account(session, discord_id)
+    deposit = PendingDeposit(discord_id=discord_id, terminal_id=terminal_id)
+    session.add(deposit)
+    session.commit()
+    return deposit.id
+
+
+def complete_deposit(session: Session, terminal_id: int, deposit_id: int, items: list[dict]) -> dict:
+    """Credits what the terminal actually collected. Raises AlreadySettled if already handled."""
+    deposit = session.get(PendingDeposit, deposit_id, with_for_update=True)
+    if not deposit or deposit.terminal_id != terminal_id:
+        raise AlreadySettled("Pending deposit not found")
+    if deposit.status != DepositStatus.pending:
+        raise AlreadySettled(f"Deposit is already {deposit.status.value}")
+
+    discord_id = deposit.discord_id
+    if any(quantity > 0 for quantity in _count_items(items).values()):
+        result = credit_deposit(session, discord_id, items)
+        deposit.status = DepositStatus.completed
+    else:
+        result = {"total": Decimal("0"), "breakdown": []}
+        deposit.status = DepositStatus.failed
+    session.commit()
+    return {"discord_id": discord_id, **result}
+
+
+def cancel_deposit(session: Session, deposit_id: int):
+    """For when the terminal never received the instruction to collect."""
+    deposit = session.get(PendingDeposit, deposit_id, with_for_update=True)
+    if deposit and deposit.status == DepositStatus.pending:
+        deposit.status = DepositStatus.failed
+    session.commit()
 
 
 def fail_stale_withdrawals(session: Session, older_than_minutes: int = 10) -> list[PendingWithdrawal]:
@@ -388,6 +474,7 @@ def fail_stale_withdrawals(session: Session, older_than_minutes: int = 10) -> li
             refund_pending_withdrawal(session, w.id)
             refunded.append(w)
         except Exception as e:
+            session.rollback()
             logger.error(f"Failed to refund withdrawal {w.id}: {e}")
 
     return refunded

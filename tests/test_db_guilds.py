@@ -75,7 +75,6 @@ def test_create_guild_unregistered(bank):
     assert bank.leaderboard() == []
 
 
-@known_bug("guild accounts need a player with the same ID to exist", raises=IntegrityError)
 def test_guild_ids_can_outgrow_player_ids(bank):
     alice = bank.player("alice")
     bank.run(create_guild, "First", alice)

@@ -15,6 +15,9 @@ class TerminalConnection:
 class TerminalConnectionManager:
     def __init__(self):
         self.connections: dict[int, TerminalConnection] = {}
+        # Discord messages to update once a deposit completes. Lost on restart, which is fine:
+        # the player gets a DM instead.
+        self.deposit_messages: dict[int, object] = {}
 
     async def connect(self, terminal_id: int, websocket: WebSocket):
         await websocket.accept()
@@ -23,8 +26,11 @@ class TerminalConnectionManager:
             websocket=websocket,
         )
 
-    def disconnect(self, terminal_id: int):
-        self.connections.pop(terminal_id, None)
+    def disconnect(self, terminal_id: int, websocket: WebSocket | None = None):
+        """Pass websocket to leave a newer connection from the same terminal alone."""
+        conn = self.connections.get(terminal_id)
+        if conn and (websocket is None or conn.websocket is websocket):
+            del self.connections[terminal_id]
 
     def is_connected(self, terminal_id: int) -> bool:
         return terminal_id in self.connections
@@ -48,6 +54,15 @@ class TerminalConnectionManager:
             })
             await conn.websocket.close()
             self.disconnect(terminal_id)
+
+    async def finish_transaction(self, terminal_id: int):
+        """If the token was regenerated while the transaction was in flight, disconnects now."""
+        conn = self.connections.get(terminal_id)
+        if not conn:
+            return
+        conn.in_transaction = False
+        if conn.pending_disconnect:
+            await self.disconnect_after_transaction(terminal_id)
 
     def claim(self, terminal_id: int, discord_id: str, channel_id: int) -> bool:
         conn = self.connections.get(terminal_id)

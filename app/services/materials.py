@@ -131,6 +131,13 @@ def calculate_withdrawal_cost(session: Session, mc_id: str, quantity: int) -> De
 
 
 def process_deposit(session: Session, discord_id: str, items: list[dict]) -> dict:
+    result = credit_deposit(session, discord_id, items)
+    session.commit()
+    return result
+
+
+def credit_deposit(session: Session, discord_id: str, items: list[dict]) -> dict:
+    """Doesn't commit, so callers can record something else in the same transaction."""
     account = _get_player_account(session, discord_id)
 
     # Separate copper from other materials — copper deposits don't pay out,
@@ -182,11 +189,17 @@ def process_deposit(session: Session, discord_id: str, items: list[dict]) -> dic
         type=TransactionType.deposit,
         note=f"Material deposit: {', '.join(items_str_parts)}",
     ))
-    session.commit()
     return {"total": total, "breakdown": breakdown}
 
 
 def process_withdrawal(session: Session, discord_id: str, items: list[dict]) -> dict:
+    result = charge_withdrawal(session, discord_id, items)
+    session.commit()
+    return result
+
+
+def charge_withdrawal(session: Session, discord_id: str, items: list[dict]) -> dict:
+    """Doesn't commit, so callers can record something else in the same transaction."""
     account = _get_player_account(session, discord_id)
     copper = session.scalar(
         select(Material).where(Material.mc_id == "create:copper_nugget").with_for_update()
@@ -240,7 +253,6 @@ def process_withdrawal(session: Session, discord_id: str, items: list[dict]) -> 
         type=TransactionType.withdrawal,
         note=f"Material withdrawal: {', '.join(items_str_parts)}",
     ))
-    session.commit()
     return {"total_cost": total_cost, "breakdown": breakdown}
 
 

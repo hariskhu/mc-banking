@@ -4,7 +4,8 @@ from datetime import datetime
 
 class AccountResponse(BaseModel):
     id: int
-    owner_type: str
+    player_id: int | None
+    guild_id: int | None
     balance: Decimal
     created_at: datetime
 

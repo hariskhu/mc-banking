@@ -3,13 +3,6 @@ local TOKEN       = "your-token-here"          -- set per terminal
 local HOST        = "mc-bank.duckdns.org:8000"
 local WS_URL      = ("ws://%s/ws/terminal/%d?token=%s"):format(HOST, TERMINAL_ID, TOKEN)
 local RECONNECT_DELAY = 30  -- seconds between reconnect attempts
-local VALID_CURRENCIES = {
-    ["create:copper_nugget"]    = true, ["minecraft:copper_ingot"] = true, ["minecraft:copper_block"] = true,
-    ["create:zinc_nugget"]      = true, ["create:zinc_ingot"]      = true, ["create:zinc_block"]      = true,
-    ["minecraft:iron_nugget"]   = true, ["minecraft:iron_ingot"]   = true, ["minecraft:iron_block"]   = true,
-    ["minecraft:gold_nugget"]   = true, ["minecraft:gold_ingot"]   = true, ["minecraft:gold_block"]   = true,
-    ["minecraft:diamond"]       = true, ["minecraft:diamond_block"] = true,
-}
 local COMPRESS_FORMS = {
     ["create:copper_nugget"]  = { ingot = "minecraft:copper_ingot", block = "minecraft:copper_block", per_ingot = 9, per_block = 81 },
     ["create:zinc_nugget"]    = { ingot = "create:zinc_ingot",      block = "create:zinc_block",      per_ingot = 9, per_block = 81 },
@@ -24,6 +17,8 @@ local vault = peripheral.find("create:item_vault")
 local monitor = peripheral.find("monitor")
 local speaker = peripheral.find("note_block") or peripheral.find("speaker")
 local deposit_pending = false
+local claimed_discord_id = nil  -- set by claim_active, sent back with deposit_ready
+local OUTBOX_FILE = "bank_outbox.json"
 
 if not barrel then
     error("No barrel found — check peripheral connections")
@@ -43,7 +38,8 @@ local NUGGET_CONVERSIONS = {
     ["minecraft:diamond"]       = { nugget = "minecraft:diamond",       per_ingot = 1, per_block = 9   },
 }
 
-local function push_items_to_barrel(mc_id, quantity)
+-- Calls on_moved(units) after every stack, so a crash partway through is still accounted for
+local function push_items_to_barrel(mc_id, quantity, on_moved)
     local barrel_name = peripheral.getName(barrel)
     local forms       = COMPRESS_FORMS[mc_id]
     local remaining   = quantity
@@ -57,6 +53,7 @@ local function push_items_to_barrel(mc_id, quantity)
                 local to_push  = math.min(item.count, remaining)
                 local actually = vault.pushItems(barrel_name, slot, to_push)
                 pushed_nuggets = pushed_nuggets + actually
+                on_moved(actually)
                 remaining      = remaining - actually
             end
         end
@@ -72,6 +69,7 @@ local function push_items_to_barrel(mc_id, quantity)
                 local to_push  = math.min(item.count, blocks_needed)
                 local actually = vault.pushItems(barrel_name, slot, to_push)
                 pushed_nuggets = pushed_nuggets + (actually * forms.per_block)
+                on_moved(actually * forms.per_block)
                 remaining      = remaining - (actually * forms.per_block)
                 blocks_needed  = blocks_needed - actually
             end
@@ -88,6 +86,7 @@ local function push_items_to_barrel(mc_id, quantity)
                     local to_push  = math.min(item.count, ingots_needed)
                     local actually = vault.pushItems(barrel_name, slot, to_push)
                     pushed_nuggets = pushed_nuggets + (actually * forms.per_ingot)
+                    on_moved(actually * forms.per_ingot)
                     remaining      = remaining - (actually * forms.per_ingot)
                     ingots_needed  = ingots_needed - actually
                 end
@@ -103,6 +102,7 @@ local function push_items_to_barrel(mc_id, quantity)
                 local to_push  = math.min(item.count, remaining)
                 local actually = vault.pushItems(barrel_name, slot, to_push)
                 pushed_nuggets = pushed_nuggets + actually
+                on_moved(actually)
                 remaining      = remaining - actually
             end
         end
@@ -152,10 +152,68 @@ local function free_barrel_slots()
     return 27 - used
 end
 
-local function dispense_items(items)
-    local all_ok  = true
-    local results = {}
+-- ── Outbox ────────────────────────────────────────────────────────────────────
+-- Reports of items this terminal has moved. Each is written to disk as the items move and kept
+-- until the server acknowledges it, so a lost connection loses nothing and a crash loses at most
+-- the one stack that was moving.
+local outbox = {}
 
+local function save_outbox()
+    local tmp  = OUTBOX_FILE .. ".tmp"
+    local file = fs.open(tmp, "w")
+    file.write(textutils.serialiseJSON(outbox))
+    file.close()
+    if fs.exists(OUTBOX_FILE) then fs.delete(OUTBOX_FILE) end
+    fs.move(tmp, OUTBOX_FILE)
+end
+
+local function load_outbox()
+    -- Only the .tmp file exists if we stopped between the delete and the move
+    local path = fs.exists(OUTBOX_FILE) and OUTBOX_FILE or (OUTBOX_FILE .. ".tmp")
+    if not fs.exists(path) then return end
+    local file = fs.open(path, "r")
+    local data = textutils.unserialiseJSON(file.readAll())
+    file.close()
+    for _, entry in ipairs(data or {}) do
+        entry.ready = true  -- if we stopped partway through, report what had moved
+        table.insert(outbox, entry)
+    end
+end
+
+local function new_report(key, msg_type, payload)
+    payload.key   = key
+    payload.items = {}
+    local entry = { key = key, type = msg_type, payload = payload, ready = false }
+    table.insert(outbox, entry)
+    save_outbox()
+    return entry
+end
+
+local function record_moved(entry, mc_id, units)
+    if units <= 0 then return end
+    for _, item in ipairs(entry.payload.items) do
+        if item.mc_id == mc_id then
+            item.quantity = item.quantity + units
+            save_outbox()
+            return
+        end
+    end
+    table.insert(entry.payload.items, { mc_id = mc_id, quantity = units })
+    save_outbox()
+end
+
+local function remove_report(key)
+    for i, entry in ipairs(outbox) do
+        if entry.key == key then
+            table.remove(outbox, i)
+            save_outbox()
+            return
+        end
+    end
+end
+
+-- Returns all_ok, error message
+local function dispense_items(items, entry)
     -- Check barrel capacity before dispensing anything
     local total_slots_needed = 0
     for _, item in ipairs(items) do
@@ -165,47 +223,43 @@ local function dispense_items(items)
     local free_slots = free_barrel_slots()
     if total_slots_needed > free_slots then
         print(("Barrel too full: need %d slots, have %d"):format(total_slots_needed, free_slots))
-        return false, {}, "Barrel does not have enough space. Please clear it first."
+        return false, "the barrel is too full, please clear it first"
     end
 
+    local all_ok = true
     for _, item in ipairs(items) do
-        local mc_id    = item.mc_id
-        local quantity = item.quantity
-        local pushed   = push_items_to_barrel(mc_id, quantity)
-
-        table.insert(results, {
-            mc_id    = mc_id,
-            quantity = pushed,
-        })
-
-        if pushed < quantity then
+        local pushed = push_items_to_barrel(item.mc_id, item.quantity, function(units)
+            record_moved(entry, item.mc_id, units)
+        end)
+        if pushed < item.quantity then
             all_ok = false
-            print(("Warning: only dispensed %d of %d %s"):format(pushed, quantity, mc_id))
+            print(("Warning: only dispensed %d of %d %s"):format(pushed, item.quantity, item.mc_id))
         end
     end
 
-    return all_ok, results, nil
+    return all_ok, nil
 end
 
-local function pull_items_from_barrel()
-    local barrel_name = peripheral.getName(barrel)
-    local vault_name  = peripheral.getName(vault)
-    local total_pulled = 0
+-- What each accepted item is worth in its base unit
+local BASE_UNITS = {}
+for base, forms in pairs(COMPRESS_FORMS) do
+    BASE_UNITS[base] = { mc_id = base, units = 1 }
+    if forms.ingot then BASE_UNITS[forms.ingot] = { mc_id = base, units = forms.per_ingot } end
+    BASE_UNITS[forms.block] = { mc_id = base, units = forms.per_block }
+end
 
-    local barrel_content = barrel.list()
-    if not barrel_content then return 0 end
-
-    for slot, item in pairs(barrel_content) do
-        if VALID_CURRENCIES[item.name] then
+local function pull_items_from_barrel(entry)
+    local vault_name = peripheral.getName(vault)
+    for slot, item in pairs(barrel.list()) do
+        local base = BASE_UNITS[item.name]
+        if base then
             print(("Pulling: %dx %s"):format(item.count, item.name))
-            local actually = barrel.pushItems(vault_name, slot)
-            total_pulled = total_pulled + actually
+            local moved = barrel.pushItems(vault_name, slot)
+            record_moved(entry, base.mc_id, moved * base.units)
         else
             print(("Skipping invalid item: %s"):format(item.name))
         end
     end
-
-    return total_pulled
 end
 
 -- ── Display helpers ───────────────────────────────────────────────────────────
@@ -350,13 +404,21 @@ local function send(data)
     end
 end
 
-local function handle_message(raw)
-    local ok, msg = pcall(textutils.unserialiseJSON, raw)
-    if not ok or not msg then
-        print("Bad message: " .. tostring(raw))
-        return
+local function flush_outbox()
+    for _, entry in ipairs(outbox) do
+        if entry.ready then
+            send({ type = entry.type, payload = entry.payload })
+        end
     end
+end
 
+local function finish_report(entry)
+    entry.ready = true
+    save_outbox()
+    pcall(send, { type = entry.type, payload = entry.payload })  -- flush_outbox retries if this fails
+end
+
+local function handle_message(msg)
     local t = msg.type
     local p = msg.payload or {}
 
@@ -364,72 +426,64 @@ local function handle_message(raw)
         -- keepalive acknowledged, nothing to do
 
     elseif t == "claim_active" then
+        claimed_discord_id = p.discord_id
         alert()
-        show_claimed(p.display_name or "Unknown")
+        show_claimed(p.display_name or p.discord_id or "Unknown")
 
     elseif t == "claim_released" then
+        claimed_discord_id = nil
         show_idle()
 
     elseif t == "deposit_accepted" then
-        deposit_pending = false
         alert()
         show_status("Processing...", "Moving items", "to vault.", colors.yellow)
-        
-        -- PHYSICALLY MOVE THE ITEMS NOW
-        local items_moved = pull_items_from_barrel()
-        print("Vault pulled " .. items_moved .. " items from deposit barrel.")
-        local total_str = ("%.2f"):format(p.total)
-        show_status(
-            "Deposit accepted!",
-            "$" .. total_str,
-            "credited to account.",
-            colors.lime
-        )
-        sleep(5)
-        show_idle()
+        -- Move the items first, then report what actually moved. The server pays for that.
+        local entry = new_report("deposit:" .. p.deposit_id, "deposit_complete", {
+            deposit_id = p.deposit_id,
+            discord_id = p.discord_id,
+        })
+        pull_items_from_barrel(entry)
+        finish_report(entry)
+        claimed_discord_id = nil
+        deposit_pending    = false
+
+    elseif t == "ack" then
+        remove_report(p.key)
+        if p.total then
+            show_status("Deposit accepted!", ("$%.2f"):format(tonumber(p.total)), "credited to account.", colors.lime)
+            sleep(5)
+            show_idle()
+        end
 
     elseif t == "deposit_rejected" then
-        deposit_pending = false
+        claimed_discord_id = nil
+        deposit_pending    = false
         alert()
         show_status("Deposit rejected.", p.reason or "", nil, colors.red)
         sleep(5)
         show_idle()
 
     elseif t == "dispense" then
+        -- Stop watching the barrel, or the dispensed items would look like a new deposit
+        claimed_discord_id = nil
         alert()
         show_status("Dispensing...", "Please wait.", nil, colors.yellow)
 
-        local ok, results, err = dispense_items(p.items or {})
+        local entry = new_report("withdrawal:" .. p.withdrawal_id, "dispense_confirm", {
+            withdrawal_id = p.withdrawal_id,
+            discord_id    = p.discord_id,
+        })
+        local ok, err = dispense_items(p.items or {}, entry)
+        entry.payload.reason = err
+        finish_report(entry)
 
         if err then
-            -- Capacity check failed — notify backend so it can refund
-            send({
-                type    = "dispense_failed",
-                payload = {
-                    discord_id = p.discord_id,
-                    reason     = err,
-                }
-            })
             show_status("Barrel full!", "Please clear", "the barrel.", colors.red)
-            sleep(5)
-            show_idle()
-            return
-        end
-
-        if ok then
-            send({
-                type    = "dispense_confirm",
-                payload = { discord_id = p.discord_id, items = results }
-            })
+        elseif ok then
             show_status("Collect your", "items from the", "barrel!", colors.lime)
         else
-            send({
-                type    = "dispense_confirm",
-                payload = { discord_id = p.discord_id, items = results, partial = true }
-            })
-            show_status("Partial fill!", "Some items may", "be missing.", colors.orange)
+            show_status("Partial fill!", "The rest was", "refunded.", colors.orange)
         end
-
         sleep(10)
         show_idle()
 
@@ -440,78 +494,77 @@ local function handle_message(raw)
     elseif t == "disconnect" then
         print("Server requested disconnect: " .. (p.reason or "unknown"))
         if ws then ws.close() end
-        ws = nil
 
     else
         print("Unknown message type: " .. tostring(t))
     end
 end
 
--- ── Deposit trigger ───────────────────────────────────────────────────────────
--- The terminal doesn't know the player's discord_id on its own.
--- The player must have claimed the terminal via /claim_terminal first.
--- When the server sends claim_active it includes their discord_id,
--- which we store here so deposit_ready can include it.
-local claimed_discord_id = nil
+-- ── Loops ─────────────────────────────────────────────────────────────────────
+-- Messages are queued and handled in their own loop. That way none are missed while one is
+-- being handled, and losing the connection can't stop items halfway between barrel and vault.
+local inbox = {}
 
-local function on_claim_active(p)
-    claimed_discord_id = p.discord_id
-    alert()
-    show_claimed(p.display_name or p.discord_id)
-end
-
-local function on_claim_released()
-    claimed_discord_id = nil
-    show_idle()
-end
-
--- Override handle_message to capture discord_id from claim
-local _base_handle = handle_message
-handle_message = function(raw)
-    local ok, msg = pcall(textutils.unserialiseJSON, raw)
-    if ok and msg then
-        if msg.type == "claim_active" then
-            on_claim_active(msg.payload or {})
-            return
-        elseif msg.type == "claim_released" then
-            on_claim_released()
-            return
+local function worker_loop()
+    while true do
+        while #inbox == 0 do os.pullEvent("bank_message") end
+        local ok, err = pcall(handle_message, table.remove(inbox, 1))
+        if not ok then
+            if err == "Terminated" then error(err, 0) end
+            print("Error handling message: " .. tostring(err))
         end
     end
-    _base_handle(raw)
 end
 
--- ── Keepalive ─────────────────────────────────────────────────────────────────
+local function receive_loop()
+    while true do
+        local raw = ws.receive()
+        if not raw then
+            print("Connection closed by server")
+            return
+        end
+        local ok, msg = pcall(textutils.unserialiseJSON, raw)
+        if ok and type(msg) == "table" then
+            table.insert(inbox, msg)
+            os.queueEvent("bank_message")
+        else
+            print("Bad message: " .. tostring(raw))
+        end
+    end
+end
+
+-- Also repeats reports the server hasn't acknowledged
 local function keepalive_loop()
     while true do
         sleep(30)
         send({ type = "ping" })
+        flush_outbox()
     end
 end
 
--- ── Barrel watcher ────────────────────────────────────────────────────────────
 -- Watches for items being placed in the barrel when a claim is active,
 -- then automatically sends deposit_ready to the backend.
 local last_item_count = 0
+
+local function count_deposit()
+    local filtered = filter_items(count_nuggets(barrel))
+    local total    = 0
+    for _, e in ipairs(filtered) do total = total + e.quantity end
+    return filtered, total
+end
 
 local function barrel_watch_loop()
     while true do
         sleep(1)
         if claimed_discord_id and not deposit_pending then
-            local items    = count_nuggets(barrel)
-            local filtered = filter_items(items)
-            local total    = 0
-            for _, e in ipairs(filtered) do total = total + e.quantity end
+            local filtered, total = count_deposit()
 
             if total > 0 and total ~= last_item_count then
                 last_item_count = total
                 sleep(5)
-                items    = count_nuggets(barrel)
-                filtered = filter_items(items)
-                total    = 0
-                for _, e in ipairs(filtered) do total = total + e.quantity end
+                filtered, total = count_deposit()
 
-                if total > 0 and not deposit_pending then
+                if total > 0 and claimed_discord_id and not deposit_pending then
                     deposit_pending = true
                     send({
                         type    = "deposit_ready",
@@ -525,15 +578,15 @@ local function barrel_watch_loop()
             elseif total == 0 then
                 last_item_count = 0
             end
+        else
+            last_item_count = 0
         end
     end
 end
 
--- ── Main connection loop ──────────────────────────────────────────────────────
-local function main()
-    show_connecting()
-
+local function connection_loop()
     while true do
+        show_connecting()
         print("Connecting to " .. WS_URL)
         local ok, err = pcall(function()
             ws = http.websocket(WS_URL)
@@ -543,32 +596,17 @@ local function main()
 
             print("Connected!")
             show_idle()
-
-            -- Run keepalive and barrel watcher in parallel with message loop
-            parallel.waitForAny(
-                -- Message receive loop
-                function()
-                    while true do
-                        local raw, binary = ws.receive()
-                        if not raw then
-                            print("Connection closed by server")
-                            break
-                        end
-                        handle_message(raw)
-                    end
-                end,
-                -- Keepalive
-                keepalive_loop,
-                -- Barrel watcher
-                barrel_watch_loop
-            )
+            flush_outbox()
+            parallel.waitForAny(receive_loop, keepalive_loop, barrel_watch_loop)
         end)
 
         if not ok then
+            if err == "Terminated" then error(err, 0) end
             print("Connection error: " .. tostring(err))
         end
 
         -- Clean up
+        if ws then pcall(ws.close) end
         ws = nil
         claimed_discord_id = nil
         last_item_count    = 0
@@ -579,4 +617,5 @@ local function main()
     end
 end
 
-main()
+load_outbox()
+parallel.waitForAny(connection_loop, worker_loop)

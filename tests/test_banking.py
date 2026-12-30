@@ -2,7 +2,7 @@
 import pytest
 from decimal import Decimal
 from app.models.player import Player
-from app.models.account import Account, AccountType
+from app.models.account import Account
 from app.models.transaction import Transaction, TransactionType
 from app.services.banking import (
     get_player_bal,
@@ -20,7 +20,7 @@ def player_a(session):
     p = Player(discord_id="111", mc_username="alice")
     session.add(p)
     session.flush()
-    a = Account(owner_type=AccountType.player, owner_id=p.id, balance=Decimal("100.00"))
+    a = Account(player_id=p.id, balance=Decimal("100.00"))
     session.add(a)
     session.commit()
     return p
@@ -30,7 +30,7 @@ def player_b(session):
     p = Player(discord_id="222", mc_username="bob")
     session.add(p)
     session.flush()
-    a = Account(owner_type=AccountType.player, owner_id=p.id, balance=Decimal("50.00"))
+    a = Account(player_id=p.id, balance=Decimal("50.00"))
     session.add(a)
     session.commit()
     return p
@@ -40,7 +40,7 @@ def broke_player(session):
     p = Player(discord_id="333", mc_username="charlie")
     session.add(p)
     session.flush()
-    a = Account(owner_type=AccountType.player, owner_id=p.id, balance=Decimal("0.00"))
+    a = Account(player_id=p.id, balance=Decimal("0.00"))
     session.add(a)
     session.commit()
     return p

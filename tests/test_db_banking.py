@@ -165,7 +165,6 @@ def test_simultaneous_transfers_cannot_overspend(bank):
     assert (bank.balance(alice), bank.balance(bob)) == (10, 90)
 
 
-@known_bug("transfers match accounts by owner ID alone, so guild 1 is confused with player 1")
 def test_transfer_reaches_the_player_not_a_guild_with_the_same_id(bank):
     alice, bob = bank.player("alice"), bank.player("bob", 100)
     bank.guild("Miners", alice)

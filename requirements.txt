@@ -9,3 +9,4 @@ sqlalchemy
 pytest
 pytest-dotenv
 pytest-asyncio
+lupa

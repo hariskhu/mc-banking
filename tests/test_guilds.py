@@ -2,7 +2,7 @@
 import pytest
 from decimal import Decimal
 from app.models.player import Player
-from app.models.account import Account, AccountType
+from app.models.account import Account
 from app.models.guild import Guild, GuildMember, GuildRole
 from app.services.guild import (
     get_member_role,
@@ -29,7 +29,7 @@ def captain(session):
     p = Player(discord_id="111", mc_username="alice")
     session.add(p)
     session.flush()
-    session.add(Account(owner_type=AccountType.player, owner_id=p.id, balance=Decimal("200.00")))
+    session.add(Account(player_id=p.id, balance=Decimal("200.00")))
     session.commit()
     return p
 
@@ -38,7 +38,7 @@ def officer(session):
     p = Player(discord_id="222", mc_username="bob")
     session.add(p)
     session.flush()
-    session.add(Account(owner_type=AccountType.player, owner_id=p.id, balance=Decimal("100.00")))
+    session.add(Account(player_id=p.id, balance=Decimal("100.00")))
     session.commit()
     return p
 
@@ -47,7 +47,7 @@ def member(session):
     p = Player(discord_id="333", mc_username="charlie")
     session.add(p)
     session.flush()
-    session.add(Account(owner_type=AccountType.player, owner_id=p.id, balance=Decimal("100.00")))
+    session.add(Account(player_id=p.id, balance=Decimal("100.00")))
     session.commit()
     return p
 
@@ -56,7 +56,7 @@ def outsider(session):
     p = Player(discord_id="444", mc_username="dave")
     session.add(p)
     session.flush()
-    session.add(Account(owner_type=AccountType.player, owner_id=p.id, balance=Decimal("100.00")))
+    session.add(Account(player_id=p.id, balance=Decimal("100.00")))
     session.commit()
     return p
 
@@ -129,8 +129,7 @@ def test_create_guild_creates_account(session, captain):
     g = create_guild(session, "NewGuild", captain.discord_id)
     account = session.scalar(
         __import__("sqlalchemy", fromlist=["select"]).select(Account).where(
-            Account.owner_type == AccountType.guild,
-            Account.owner_id == g.id,
+            Account.guild_id == g.id,
         )
     )
     assert account is not None
@@ -259,7 +258,7 @@ def test_disband_removes_all_members(session, guild, captain, officer, member):
     # Drain guild account first
     guild_account = session.scalar(
         __import__("sqlalchemy", fromlist=["select"]).select(Account).where(
-            Account.owner_type == AccountType.guild
+            Account.guild_id.is_not(None)
         )
     )
     guild_account.balance = Decimal("0")
