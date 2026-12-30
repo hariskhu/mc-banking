@@ -1,4 +1,4 @@
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_DOWN
 from sqlalchemy.orm import Session
 from sqlalchemy import select, func
 from app.models.prediction import Prediction, PredictionBet, PredictionSide
@@ -80,6 +80,20 @@ def get_prediction_totals(session: Session, prediction_id: int) -> dict:
     return totals
 
 
+def _split_pot(pot: Decimal, stakes: dict[str, Decimal]) -> dict[str, Decimal]:
+    """Splits the pot by stake, in whole cents that add up to exactly the pot."""
+    cent = Decimal("0.01")
+    total = sum(stakes.values())
+    exact = {who: stake * pot / total for who, stake in stakes.items()}
+    payouts = {who: share.quantize(cent, ROUND_DOWN) for who, share in exact.items()}
+
+    # Leftover cents go to whoever lost the most to rounding
+    leftover = int((pot - sum(payouts.values())) / cent)
+    for who in sorted(exact, key=lambda w: exact[w] - payouts[w], reverse=True)[:leftover]:
+        payouts[who] += cent
+    return payouts
+
+
 def resolve_prediction(session: Session, prediction_id: int, outcome: PredictionSide) -> dict:
     prediction = session.get(Prediction, prediction_id)
     if not prediction:
@@ -116,14 +130,17 @@ def resolve_prediction(session: Session, prediction_id: int, outcome: Prediction
                 "won": None,
             }
     else:
+        payouts = _split_pot(total_pot, {
+            discord_id: sides[winning_side]
+            for discord_id, sides in player_bets.items() if sides[winning_side] > 0
+        })
         for discord_id, sides in player_bets.items():
             winning_bet = sides[winning_side]
             losing_bet = sides[losing_side]
             payout = Decimal("0")
 
             if winning_bet > 0:
-                share = winning_bet / winning_pot
-                payout = (share * total_pot).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+                payout = payouts[discord_id]
                 account = _get_player_account(session, discord_id)
                 account.balance += payout
                 session.add(Transaction(

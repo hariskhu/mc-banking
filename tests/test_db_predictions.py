@@ -11,7 +11,7 @@ from app.services.predictions import (
     refund_prediction,
     resolve_prediction,
 )
-from scenarios import NOBODY, D, known_bug
+from scenarios import NOBODY, D
 
 YES, NO = PredictionSide.yes, PredictionSide.no
 
@@ -144,14 +144,16 @@ def test_nobody_won_means_everyone_is_refunded(bank, players, prediction):
     }
 
 
-@known_bug("each payout is rounded on its own, so together they can exceed the pot")
-def test_payouts_never_exceed_the_pot(bank, players, prediction):
+@pytest.mark.parametrize("losing_bet", [1, 2, "0.01"])
+def test_payouts_add_up_to_the_pot(bank, players, prediction, losing_bet):
     loser = bank.player("dave", 100)
     for player in players:
         bet(bank, player, 1, YES)
-    bet(bank, loser, 2, NO)
+    bet(bank, loser, losing_bet, NO)
     bank.run(resolve_prediction, prediction, YES)
-    assert bank.total_money() <= 400
+    assert bank.total_money() == 400
+    payouts = balances(bank, players)
+    assert max(payouts) - min(payouts) <= D("0.01")
 
 
 # ── refund_prediction ────────────────────────────────────────────────────────
