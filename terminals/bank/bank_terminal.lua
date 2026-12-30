@@ -1,7 +1,7 @@
 local TERMINAL_ID = -1                         -- set per terminal
 local TOKEN       = "your-token-here"          -- set per terminal
-local HOST        = "mc-bank.duckdns.org:8000"
-local WS_URL      = ("ws://%s/ws/terminal/%d?token=%s"):format(HOST, TERMINAL_ID, TOKEN)
+local HOST        = "mc-banking-production.up.railway.app"
+local WS_URL      = ("wss://%s/ws/terminal/%d?token=%s"):format(HOST, TERMINAL_ID, TOKEN)
 local RECONNECT_DELAY = 30  -- seconds between reconnect attempts
 local COMPRESS_FORMS = {
     ["create:copper_nugget"]  = { ingot = "minecraft:copper_ingot", block = "minecraft:copper_block", per_ingot = 9, per_block = 81 },

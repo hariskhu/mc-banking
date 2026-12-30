@@ -46,8 +46,8 @@ Each phase is its own commit with tests, and can start in a fresh session. First
 
 ## Phase 5: Railway move and live testing (after all features are in)
 - AWS scripts and the systemd service are already removed from the repo.
-- Add a start command to the `Dockerfile` that uses Railway's `PORT`; it has none today.
-- Point `HOST` in `bank_terminal.lua` and `shop_terminal.lua` at the Railway address and switch `ws://` to `wss://`. They still use the old DuckDNS address.
+- The `Dockerfile` start command uses Railway's `PORT` (done). Run a single replica, since terminal connections and shop stock are kept in memory.
+- Both terminal programs point at the Railway address over `wss://` (done).
 - You add `DATABASE_URL`, `DISCORD_TOKEN`, `GUILD_ID` and `MY_ID` directly in Railway.
 - Then test everything in-game together: deposits, withdrawals, orders and shops.
 

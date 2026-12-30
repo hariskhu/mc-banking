@@ -2,8 +2,8 @@
 -- The storage can be any inventory: a barrel, chest or Create item vault.
 local TERMINAL_ID = -1                         -- set per shop
 local TOKEN       = "your-token-here"          -- set per shop
-local HOST        = "mc-bank.duckdns.org:8000"
-local WS_URL      = ("ws://%s/ws/terminal/%d?token=%s"):format(HOST, TERMINAL_ID, TOKEN)
+local HOST        = "mc-banking-production.up.railway.app"
+local WS_URL      = ("wss://%s/ws/terminal/%d?token=%s"):format(HOST, TERMINAL_ID, TOKEN)
 local RECONNECT_DELAY = 30   -- seconds between reconnect attempts
 local STOCK_INTERVAL  = 5    -- seconds between stock counts
 local PAGE_TIME       = 5    -- seconds each page of listings is shown
