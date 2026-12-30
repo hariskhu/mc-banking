@@ -6,3 +6,4 @@ from app.models.terminal import Terminal, ShopListing, BuybackListing, ServiceLi
 from app.models.pending_withdrawal import PendingWithdrawal
 from app.models.pending_deposit import PendingDeposit
 from app.models.purchase_order import PurchaseOrder
+from app.models.shop_purchase import ShopPurchase

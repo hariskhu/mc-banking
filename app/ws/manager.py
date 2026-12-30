@@ -1,16 +1,19 @@
 from fastapi import WebSocket
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
+from app.models.terminal import TerminalType
 
 @dataclass
 class TerminalConnection:
     terminal_id: int
     websocket: WebSocket
+    type: TerminalType
     pending_disconnect: bool = False
     in_transaction: bool = False
     claimed_by: str | None = None      # discord_id
     claimed_at: datetime | None = None  # for timeout checking
     claim_channel_id: int | None = None  # where to post deposit confirmation
+    stock: dict[int, int] = field(default_factory=dict)  # shops only: items in storage by listing ID
 
 class TerminalConnectionManager:
     def __init__(self):
@@ -19,11 +22,12 @@ class TerminalConnectionManager:
         # the player gets a DM instead.
         self.deposit_messages: dict[int, object] = {}
 
-    async def connect(self, terminal_id: int, websocket: WebSocket):
+    async def connect(self, terminal_id: int, websocket: WebSocket, type: TerminalType):
         await websocket.accept()
         self.connections[terminal_id] = TerminalConnection(
             terminal_id=terminal_id,
             websocket=websocket,
+            type=type,
         )
 
     def disconnect(self, terminal_id: int, websocket: WebSocket | None = None):

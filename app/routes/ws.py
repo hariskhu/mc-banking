@@ -1,10 +1,11 @@
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query
 from app.database import SessionLocal
-from app.models.terminal import Terminal
+from app.models.terminal import Terminal, TerminalType
 from app.ws.manager import manager
 from bot.main import client, fill_orders, notify
 from bot.cogs.ui.terminal_views import DepositConfirmView
 from app.services.terminals import AlreadySettled, complete_deposit, confirm_withdrawal
+from app.services.shops import record_stock, send_listings, settle_purchase
 from app.services.materials import format_amount, get_material, quote_deposit
 from decimal import Decimal
 import json
@@ -26,8 +27,9 @@ async def terminal_websocket(
         if not terminal or terminal.token != token or not terminal.active:
             await websocket.close(code=4001)
             return
+        terminal_type = terminal.type
 
-    await manager.connect(terminal_id, websocket)
+    await manager.connect(terminal_id, websocket, terminal_type)
     logger.info(f"Terminal {terminal_id} connected")
 
     try:
@@ -53,6 +55,14 @@ async def handle_terminal_message(terminal_id: int, data: dict):
 
     if msg_type == "ping":
         await manager.send(terminal_id, {"type": "pong"})
+
+    # Guilds control their own shops' computers. Accepting bank messages from one would let it
+    # report deposits that never happened.
+    elif conn.type == TerminalType.shop:
+        await handle_shop_message(terminal_id, msg_type, payload)
+
+    elif conn.type != TerminalType.bank:
+        logger.warning(f"Terminal {terminal_id} is a {conn.type.value} and can't send {msg_type}")
 
     elif msg_type in ("dispense_confirm", "dispense_failed"):
         await handle_dispense_report(terminal_id, payload)
@@ -130,6 +140,58 @@ async def handle_terminal_message(terminal_id: int, data: dict):
 
     else:
         logger.warning(f"Terminal {terminal_id} sent unknown message type: {msg_type}")
+
+
+# Shops send a code rather than text, so guilds can't write messages the bot sends
+SHOP_FAILURES = {
+    "out_of_stock": "the shop ran out of stock",
+    "output_full":  "the output barrel was too full",
+}
+
+
+async def handle_shop_message(terminal_id: int, msg_type: str, payload: dict):
+    if msg_type == "shop_ready":
+        with SessionLocal() as session:
+            await send_listings(session, terminal_id)
+
+    elif msg_type == "stock":
+        record_stock(terminal_id, _item_list(payload))
+
+    elif msg_type == "purchase_complete":
+        await handle_purchase_complete(terminal_id, payload)
+
+    else:
+        logger.warning(f"Shop {terminal_id} sent unknown message type: {msg_type}")
+
+
+async def handle_purchase_complete(terminal_id: int, payload: dict):
+    """The shop finished dispensing. It repeats this report until it's acknowledged."""
+    purchase_id = payload.get("purchase_id")
+    result      = None
+
+    try:
+        with SessionLocal() as session:
+            result = settle_purchase(session, terminal_id, purchase_id, int(payload.get("dispensed", 0)))
+        logger.info(f"Purchase {purchase_id} settled by shop {terminal_id}, refunded ${result['refund']}")
+    except AlreadySettled as e:
+        logger.warning(f"Report for purchase {purchase_id} ignored: {e}. Payload: {payload}")
+    except Exception:
+        logger.exception(f"Could not settle purchase {purchase_id}, the shop will retry")
+        return
+
+    await manager.send(terminal_id, {"type": "ack", "payload": {"key": payload.get("key")}})
+    await manager.finish_transaction(terminal_id)
+
+    if not result:
+        return
+    if result["refund"]:
+        reason = SHOP_FAILURES.get(str(payload.get("reason")), "the shop couldn't dispense everything")
+        await notify(
+            result["discord_id"],
+            f"Part or all of purchase **#{purchase_id}** wasn't dispensed: {reason}. "
+            f"**${result['refund']:,.2f}** has been refunded.",
+        )
+    await fill_orders()
 
 
 async def handle_dispense_report(terminal_id: int, payload: dict):

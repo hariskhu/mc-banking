@@ -9,8 +9,8 @@ import pytest
 
 from app.database import SessionLocal
 from app.models.guild import GuildRole
-from app.models.terminal import TerminalType
-from app.services import banking, guild, materials, terminals
+from app.services import banking, guild, materials, shops, terminals
+from app.models.terminal import Terminal, TerminalType
 from app.ws.manager import TerminalConnection, manager
 
 COPPER  = "create:copper_nugget"
@@ -136,9 +136,28 @@ class Bank:
             self.connect(terminal_id)
         return terminal_id
 
+    def shop(self, manager_id: str, name="Shop", online=True) -> int:
+        """Creates a shop for the guild that manager_id runs, and returns its ID."""
+        shop_id = self.run(shops.create_shop, manager_id, name, "by the well", read=lambda t: t.id)
+        if online:
+            self.connect(shop_id)
+        return shop_id
+
+    def listing(self, manager_id: str, shop_id: int, item="minecraft:oak_log", quantity=64, price=10, stock=None) -> int:
+        """Adds a listing, optionally with stock reported by the shop, and returns its ID."""
+        listing_id = self.run(
+            shops.add_listing, manager_id, shop_id, item, quantity, D(price), read=lambda l: l.id
+        )
+        if stock is not None:
+            manager.connections[shop_id].stock[listing_id] = stock
+        return listing_id
+
     def connect(self, terminal_id: int, broken=False) -> FakeSocket:
         socket = FakeSocket(broken)
-        manager.connections[terminal_id] = TerminalConnection(terminal_id, socket)
+        with SessionLocal() as session:
+            terminal = session.get(Terminal, terminal_id)
+            type = terminal.type if terminal else TerminalType.bank
+        manager.connections[terminal_id] = TerminalConnection(terminal_id, socket, type)
         return socket
 
     async def request(self, discord_id: str, terminal_id: int, *items: tuple[str, int]) -> int:

@@ -1,9 +1,11 @@
 from decimal import Decimal
 from sqlalchemy.orm import Session
-from sqlalchemy import select, update as sql_update
+from sqlalchemy import delete, select, update as sql_update
 from app.models.guild import Guild, GuildMember, GuildRole
 from app.models.account import Account
 from app.models.player import Player
+from app.models.shop_purchase import PurchaseStatus, ShopPurchase
+from app.models.terminal import ShopListing, Terminal
 from app.models.transaction import Transaction
 
 
@@ -206,11 +208,24 @@ def disband_guild(session: Session, captain_discord_id: str) -> str:
     guild = session.get(Guild, guild_id)
     guild_name = guild.name
 
+    # Checked before the balance, since a purchase finishing in between would add to it
+    shop_ids = session.scalars(select(Terminal.id).where(Terminal.guild_id == guild_id)).all()
+    if session.scalar(
+        select(ShopPurchase.id)
+        .where(ShopPurchase.terminal_id.in_(shop_ids), ShopPurchase.status == PurchaseStatus.pending)
+        .limit(1)
+    ):
+        raise ValueError("One of your shops has an unfinished purchase. Try again once it's done.")
+
     guild_account = session.scalar(
         select(Account).where(Account.guild_id == guild_id)
     )
     if guild_account and guild_account.balance > 0:
         raise ValueError("Drain the guild account before disbanding")
+
+    session.execute(delete(ShopPurchase).where(ShopPurchase.terminal_id.in_(shop_ids)))
+    session.execute(delete(ShopListing).where(ShopListing.terminal_id.in_(shop_ids)))
+    session.execute(delete(Terminal).where(Terminal.id.in_(shop_ids)))
 
     members = session.scalars(
         select(GuildMember).where(GuildMember.guild_id == guild_id)

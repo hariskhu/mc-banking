@@ -471,6 +471,9 @@ def _count_items(items: list[dict]) -> dict[str, int]:
 # -------- DEPOSITS --------
 def start_deposit(session: Session, discord_id: str, terminal_id: int) -> int:
     """Records that the player confirmed. Nothing is credited until complete_deposit."""
+    # Guilds control their own shops' computers, so only the bank's can say what was deposited
+    if _get_terminal(session, terminal_id).type != TerminalType.bank:
+        raise ValueError("Deposits can only be made at bank terminals")
     _get_player_account(session, discord_id)
     deposit = PendingDeposit(discord_id=discord_id, terminal_id=terminal_id)
     session.add(deposit)

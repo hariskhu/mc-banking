@@ -1,6 +1,7 @@
 """Discord commands that show prices or amounts, run with a fake interaction."""
 from types import SimpleNamespace
 
+import discord
 import pytest
 
 from app.routes import ws
@@ -163,3 +164,65 @@ async def test_stale_refunds_tell_players(bank, alice, dms, monkeypatch):
     interaction = FakeInteraction(alice)
     await bot.zz_refund_stale_withdrawals.callback(interaction)
     assert dms == [(alice, "Your withdrawal request **#1** timed out. $1.00 was refunded.")]
+
+
+# ── Guild shops ──────────────────────────────────────────────────────────────
+
+async def test_shop_from_creating_to_buying(bank, alice, dms):
+    captain = bank.player("captain")
+    bank.guild("Miners", captain)
+    owner, buyer = FakeInteraction(captain), FakeInteraction(alice)
+
+    await bot.shop_create_cmd.callback(owner, "Logs R Us", "100 64 -20")
+    dm, reply = owner.sent
+    assert "Token:" in dm.text and "Token:" not in reply.text
+    shop = 1
+    socket = bank.connect(shop)
+
+    await bot.shop_add_cmd.callback(owner, shop, "oak_log", 64, "$10")
+    assert "#1" in owner.sent[-1].text
+    assert socket.sent[-1]["payload"]["listings"][0]["price"] == "10.00"
+    await ws.handle_terminal_message(shop, {"type": "stock", "payload": {"items": [{"listing_id": 1, "count": 64}]}})
+
+    await bot.find_item_cmd.callback(buyer, "oak log")
+    assert "**$10.00** | Stock: 64\nLogs R Us (terminal 1) at 100 64 -20" in buyer.sent[-1].embed.description
+    buyer.channel_id, buyer.user.display_name = 1, "alice"
+    await bot.claim_terminal_cmd.callback(buyer, shop)
+    assert "/buy" in buyer.sent[-1].embed.description
+    await bot.buy_cmd.callback(buyer, 1)
+    assert "64x" in buyer.sent[-1].text
+    assert (bank.balance(alice), manager.get_claimant(shop)) == (990, None)
+
+    await bot.disband_guild_cmd.callback(owner)
+    assert "unfinished purchase" in owner.sent[-1].text
+    await ws.handle_terminal_message(shop, {"type": "purchase_complete", "payload": {
+        "key": "k", "purchase_id": 1, "dispensed": 0, "reason": "output_full",
+    }})
+    assert "too full" in dms[-1][1] and bank.balance(alice) == 1000
+
+    await bot.shop_remove_cmd.callback(owner, 1)
+    assert socket.sent[-1]["payload"]["listings"] == []
+    await bot.find_item_cmd.callback(buyer, "oak log")
+    assert "No shops" in buyer.sent[-1].text
+    await bot.disband_guild_cmd.callback(owner)
+    assert "disbanded" in owner.sent[-1].text and not manager.is_connected(shop)
+
+
+async def test_shop_token_is_shown_privately_when_dms_are_closed(bank):
+    captain = bank.player("captain")
+    bank.guild("Miners", captain)
+    interaction = FakeInteraction(captain)
+
+    async def closed(text):
+        raise discord.Forbidden(SimpleNamespace(status=403, reason=""), "closed")
+
+    interaction.user.send = closed
+    await bot.shop_create_cmd.callback(interaction, "Shop", "here")
+    assert "Token:" in interaction.sent[-1].text
+
+
+@pytest.mark.parametrize("price", ["lots", "NaN", "Infinity"])
+async def test_shop_add_bad_price(bank, price):
+    interaction = FakeInteraction(bank.player("captain"))
+    await bot.shop_add_cmd.callback(interaction, 1, "oak_log", 1, price)
+    assert interaction.sent[-1].text == "Invalid price."

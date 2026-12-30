@@ -5,10 +5,11 @@ from sqlalchemy import delete, func, select, text
 from app.models.pending_deposit import DepositStatus, PendingDeposit
 from app.models.pending_withdrawal import PendingWithdrawal, WithdrawalStatus
 from app.models.purchase_order import OrderStatus, PurchaseOrder
+from app.models.shop_purchase import PurchaseStatus, ShopPurchase
 
 
 def delete_old_records(session: Session, days: int = 7) -> int:
-    """Deletes finished withdrawals, deposits and orders. Returns how many rows went."""
+    """Deletes finished withdrawals, deposits, shop purchases and orders. Returns how many rows went."""
     cutoff = func.now() - timedelta(days=days)
     deleted = 0
     for statement in (
@@ -17,6 +18,9 @@ def delete_old_records(session: Session, days: int = 7) -> int:
         ),
         delete(PendingDeposit).where(
             PendingDeposit.status != DepositStatus.pending, PendingDeposit.created_at < cutoff
+        ),
+        delete(ShopPurchase).where(
+            ShopPurchase.status != PurchaseStatus.pending, ShopPurchase.created_at < cutoff
         ),
         delete(PurchaseOrder).where(
             PurchaseOrder.status.in_([OrderStatus.collected, OrderStatus.cancelled]),

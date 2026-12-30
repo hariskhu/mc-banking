@@ -25,14 +25,17 @@ Each phase is its own commit with tests, and can start in a fresh session. First
 - A fill charges the actual cost, reserves the items and DMs the player, who runs `/collect` at a bank terminal. Anything not dispensed stays reserved for them.
 - Iron's price never moves, so iron orders under $1 per ingot are rejected and the rest simply wait for stock.
 
-## Phase 4: Guild shops
+## Phase 4: Guild shops (done)
 - Officers and captains use `/shop_create` (name, location; token sent by DM), `/shop_add` (item ID, quantity, price) and `/shop_remove`. This reuses the existing shop terminal and listing tables.
 - New `terminals/shop/shop_terminal.lua`, modelled on `bank_terminal.lua`: same structure (outbox, worker loop, reconnecting) and a similar physical layout, so guilds can build a shop the way the bank is built.
 - **Layout:** monitor on top, storage behind the computer, output barrel in front. The storage is generic: whatever inventory is at the back (barrel, chest or Create item vault). Use `peripheral.wrap("back")` and `peripheral.wrap("front")`, not `peripheral.find` by block type as the bank does, because the storage and the output can both be barrels.
 - It reports stock, shows listings on the monitor and dispenses into the output barrel.
 - Buyers claim the shop and use `/buy`. The money is held, then goes to the guild treasury once the shop confirms dispensing, or is refunded if it fails. `/find_item` lists price, stock and location.
+- Undispensed items are refunded in proportion. If a shop never reports back, `zz_refund_stale_purchases` refunds the buyer.
+- Shops only sell plain items. The database and terminal can match an item's NBT, but `/shop_add` has no way to pick it, so enchanted or damaged items count as out of stock.
+- A guild can't disband during an unfinished purchase. Disbanding deletes its shops.
 - Buying from a shop must stay allowed with open purchase orders. Call `fill_orders()` after anything outside a slash command that changes supply or balances.
-- Guilds control their own computers, so a shop could lie about dispensing. The server sets prices and logs every sale, so a dishonest shop can cheat a buyer but can't create money.
+- Guilds control their own computers, so a shop could lie about dispensing. The server sets prices and logs every sale, so a dishonest shop can cheat a buyer but can't create money. Bank messages, such as deposits, are ignored from shop terminals.
 
 ## Storage (Neon's 1 GB limit)
 - **Expected use:** about 10 MB for the season, assuming 50 players making 50 transactions a day for 14 days at roughly 300 bytes each. Paying for storage shouldn't be necessary.
@@ -44,13 +47,13 @@ Each phase is its own commit with tests, and can start in a fresh session. First
 ## Phase 5: Railway move and live testing (after all features are in)
 - AWS scripts and the systemd service are already removed from the repo.
 - Add a start command to the `Dockerfile` that uses Railway's `PORT`; it has none today.
-- Point `HOST` in `bank_terminal.lua` at the Railway address and switch `ws://` to `wss://`. It still uses the old DuckDNS address.
+- Point `HOST` in `bank_terminal.lua` and `shop_terminal.lua` at the Railway address and switch `ws://` to `wss://`. They still use the old DuckDNS address.
 - You add `DATABASE_URL`, `DISCORD_TOKEN`, `GUILD_ID` and `MY_ID` directly in Railway.
 - Then test everything in-game together: deposits, withdrawals, orders and shops.
 
 ## Testing
 - Keep the black box suite passing. Only tests that assume the copper peg get rewritten, and each fixed bug loses its `known_bug` mark.
-- `tests/test_bank_terminal_lua.py` runs the bank terminal against stand-ins for the ComputerCraft APIs. Real peripherals stay unproven until the in-game testing in phase 5. Leave time before launch to fix what that finds.
+- `tests/test_bank_terminal_lua.py` and `tests/test_shop_terminal_lua.py` run the terminals against stand-ins for the ComputerCraft APIs. Real peripherals stay unproven until the in-game testing in phase 5. Leave time before launch to fix what that finds.
 
 ## Decisions
 - Iron stays fixed at $1 per ingot, so iron farms never move exchange rates.

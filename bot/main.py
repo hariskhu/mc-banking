@@ -65,6 +65,7 @@ from app.services.terminals import (
     regenerate_token,
     set_terminal_active,
     get_all_terminals,
+    get_terminals_by_guild,
     get_pending_withdrawals,
     refund_pending_withdrawal,
     check_no_open_orders,
@@ -78,6 +79,15 @@ from app.services.orders import (
     get_order,
     get_reserved,
     place_order,
+)
+from app.services.shops import (
+    add_listing,
+    buy,
+    create_shop,
+    find_item,
+    refund_stale_purchases,
+    remove_listing,
+    send_listings,
 )
 from app.services.maintenance import database_size_mb, delete_old_records
 from app.models.pending_withdrawal import PendingWithdrawal, WithdrawalStatus
@@ -489,8 +499,12 @@ async def disband_guild_cmd(interaction: discord.Interaction):
 
     with SessionLocal() as session:
         try:
+            guild = get_guild(session, str(interaction.user.id))
+            shop_ids = [t.id for t in get_terminals_by_guild(session, guild.id)]
             guild_name = disband_guild(session, str(interaction.user.id))
             await interaction.followup.send(f"**{guild_name}** has been disbanded.")
+            for shop_id in shop_ids:
+                await manager.disconnect_after_transaction(shop_id)
         except PermissionError:
             await interaction.followup.send("Only the captain can disband the guild.")
         except ValueError as e:
@@ -1260,8 +1274,8 @@ async def zz_bank_supply(interaction: discord.Interaction, ephemeral: bool = Fal
         await interaction.followup.send("Check your DMs!", ephemeral=True)
         await interaction.user.send(embed=embed)
 
-@tree.command(name="claim_terminal", description="Claim a bank terminal to make a deposit")
-@app_commands.describe(terminal_id="ID of the bank terminal")
+@tree.command(name="claim_terminal", description="Claim a bank terminal or guild shop so you can use it")
+@app_commands.describe(terminal_id="ID shown on the monitor")
 async def claim_terminal_cmd(interaction: discord.Interaction, terminal_id: int):
     await interaction.response.defer()
 
@@ -1272,9 +1286,10 @@ async def claim_terminal_cmd(interaction: discord.Interaction, terminal_id: int)
         from app.models.terminal import TerminalType
         try:
             terminal = _get_terminal(session, terminal_id)
-            if terminal.type != TerminalType.bank:
-                await interaction.followup.send("That is not a bank terminal.")
+            if terminal.type not in (TerminalType.bank, TerminalType.shop):
+                await interaction.followup.send("That is not a bank terminal or shop.")
                 return
+            is_shop = terminal.type == TerminalType.shop
             if not terminal.active:
                 await interaction.followup.send("That terminal is currently inactive.")
                 return
@@ -1314,10 +1329,13 @@ async def claim_terminal_cmd(interaction: discord.Interaction, terminal_id: int)
     })
 
     embed = discord.Embed(
-        title="🏦 Terminal Claimed",
+        title="🛒 Shop Claimed" if is_shop else "🏦 Terminal Claimed",
         description=(
             f"You have claimed **Terminal #{terminal_id}**.\n\n"
-            f"Place your items in the barrel, then wait for the confirmation prompt.\n"
+            + (
+                "Use `/buy` with a listing number from the monitor.\n" if is_shop
+                else "Place your items in the barrel, then wait for the confirmation prompt.\n"
+            ) +
             f"Your claim expires in **2 minutes**."
         ),
         color=discord.Color.blue(),
@@ -1326,8 +1344,8 @@ async def claim_terminal_cmd(interaction: discord.Interaction, terminal_id: int)
     await interaction.followup.send(embed=embed)
 
 
-@tree.command(name="release_claim", description="Release your claim on a bank terminal")
-@app_commands.describe(terminal_id="ID of the bank terminal")
+@tree.command(name="release_claim", description="Release your claim on a terminal or shop")
+@app_commands.describe(terminal_id="ID of the terminal")
 async def release_claim_cmd(interaction: discord.Interaction, terminal_id: int):
     await interaction.response.defer()
 
@@ -1525,6 +1543,153 @@ async def collect_cmd(interaction: discord.Interaction, terminal_id: int):
 
     manager.release_claim(terminal_id, discord_id)
     await interaction.followup.send(f"Dispensing **{description}**. Collect it from the terminal barrel.")
+
+
+# -------- GUILD SHOPS --------
+
+@tree.command(name="shop_create", description="Set up a shop for your guild (officers and captains)")
+@app_commands.describe(name="Shop name", location="Where to find it, such as coordinates")
+async def shop_create_cmd(interaction: discord.Interaction, name: str, location: str):
+    await interaction.response.defer(ephemeral=True)
+
+    with SessionLocal() as session:
+        try:
+            shop = create_shop(session, str(interaction.user.id), name, location)
+            shop_name, shop_id, token = shop.name, shop.id, shop.token
+        except (ValueError, PermissionError) as e:
+            await interaction.followup.send(str(e), ephemeral=True)
+            return
+
+    details = (
+        f"**Shop created:** {shop_name}\n"
+        f"**Terminal ID:** {shop_id}\n"
+        f"**Token:** `{token}`\n"
+        f"Put both at the top of `shop_terminal.lua` on the shop's computer. "
+        f"Keep the token secret, since anyone who has it can control your shop."
+    )
+    try:
+        await interaction.user.send(details)
+    except discord.HTTPException:
+        # Only they can see this reply, and the token isn't shown anywhere else
+        await interaction.followup.send(f"I couldn't DM you, so save this now.\n\n{details}", ephemeral=True)
+        return
+    await interaction.followup.send(
+        f"**{shop_name}** created with ID **{shop_id}**. Its token was sent to you by DM. "
+        f"Add things to sell with `/shop_add`.",
+        ephemeral=True,
+    )
+
+
+@tree.command(name="shop_add", description="Add a listing to your guild's shop (officers and captains)")
+@app_commands.describe(
+    terminal_id="ID of the shop",
+    item_id="Minecraft item ID, such as minecraft:oak_log",
+    quantity="How many items the buyer gets",
+    price="Price for that many items together",
+)
+async def shop_add_cmd(interaction: discord.Interaction, terminal_id: int, item_id: str, quantity: int, price: str):
+    await interaction.response.defer()
+
+    try:
+        decimal_price = Decimal(price.replace("$", "").replace(",", "")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if not decimal_price.is_finite():
+            raise InvalidOperation
+    except InvalidOperation:
+        await interaction.followup.send("Invalid price.")
+        return
+
+    with SessionLocal() as session:
+        try:
+            listing = add_listing(session, str(interaction.user.id), terminal_id, item_id, quantity, decimal_price)
+            text = f"Listing **#{listing.id}** added: {quantity:,}x `{listing.item_name}` for **${decimal_price:,.2f}**."
+        except (ValueError, PermissionError) as e:
+            await interaction.followup.send(str(e))
+            return
+        await send_listings(session, terminal_id)
+    await interaction.followup.send(text)
+
+
+@tree.command(name="shop_remove", description="Remove a listing from your guild's shop (officers and captains)")
+@app_commands.describe(listing_id="Listing number shown on the shop's monitor")
+async def shop_remove_cmd(interaction: discord.Interaction, listing_id: int):
+    await interaction.response.defer()
+
+    with SessionLocal() as session:
+        try:
+            terminal_id = remove_listing(session, str(interaction.user.id), listing_id)
+        except (ValueError, PermissionError) as e:
+            await interaction.followup.send(str(e))
+            return
+        await send_listings(session, terminal_id)
+    await interaction.followup.send(f"Listing **#{listing_id}** removed.")
+
+
+@tree.command(name="buy", description="Buy from a guild shop you've claimed")
+@app_commands.describe(
+    listing_id="Listing number shown on the shop's monitor",
+    times="How many times to buy the listing (default 1)",
+)
+async def buy_cmd(interaction: discord.Interaction, listing_id: int, times: int = 1):
+    await interaction.response.defer()
+    discord_id = str(interaction.user.id)
+
+    with SessionLocal() as session:
+        try:
+            purchase = await buy(session, discord_id, listing_id, times)
+        except ValueError as e:
+            await interaction.followup.send(str(e))
+            return
+
+    manager.release_claim(purchase["terminal_id"], discord_id)
+    await interaction.followup.send(
+        f"Buying {purchase['quantity']:,}x `{purchase['item_name']}` for **${purchase['price']:,.2f}** "
+        f"(purchase **#{purchase['id']}**). Collect it from the shop's output barrel. "
+        f"Anything that isn't dispensed will be refunded."
+    )
+
+
+@tree.command(name="find_item", description="Find guild shops selling an item")
+@app_commands.describe(item="Item to search for, such as oak log")
+async def find_item_cmd(interaction: discord.Interaction, item: str):
+    await interaction.response.defer()
+
+    with SessionLocal() as session:
+        try:
+            results = find_item(session, item)
+        except ValueError as e:
+            await interaction.followup.send(str(e))
+            return
+
+    if not results:
+        await interaction.followup.send("No shops are selling that.")
+        return
+
+    lines = []
+    for r in results:
+        stock = "Stock unknown (offline)" if r["stock"] is None else f"Stock: {r['stock']:,}"
+        lines.append(
+            f"**#{r['listing_id']}** {r['quantity']:,}x `{r['item_name']}` for **${r['price']:,.2f}** | {stock}\n"
+            f"{r['shop']} (terminal {r['terminal_id']}) at {r['location']}"
+        )
+    embed = discord.Embed(title="🛒 Shop Listings", description="\n".join(lines), color=discord.Color.blue())
+    embed.set_footer(text="At the shop, use /claim_terminal and then /buy.")
+    await interaction.followup.send(embed=embed)
+
+
+@tree.command(name="zz_refund_stale_purchases", description="[ADMIN] Refund shop purchases pending over 10 minutes")
+@app_commands.check(is_admin)
+async def zz_refund_stale_purchases(interaction: discord.Interaction):
+    await interaction.response.defer()
+
+    with SessionLocal() as session:
+        refunded = refund_stale_purchases(session)
+
+    await interaction.followup.send(f"Stale shop purchases refunded: **{len(refunded)}**.")
+    for p in refunded:
+        await notify(
+            p["discord_id"],
+            f"The shop never finished purchase **#{p['id']}**. **${p['refund']:,.2f}** has been refunded.",
+        )
 
 
 @tree.command(name="zz_pending_withdrawals", description="[ADMIN] View all pending withdrawals")
