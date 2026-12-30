@@ -17,7 +17,9 @@ Each phase is its own commit with tests, and can start in a fresh session. First
 - Fix the bug that prices items at $0 when the vault is nearly empty, and make seeding update existing rows.
 
 ## Phase 3: Purchase orders (done)
-- `/order material quantity max_total`, `/orders` and `/cancel_order`. No money is held: players with open orders can still spend in guild shops and transfer money, but can't use `/withdraw` until the order fills or they cancel.
+- `/order material quantity max_total`, `/orders` and `/cancel_order`. No money is held.
+- One order per player. They can't place another until it's cancelled or fully collected.
+- An open order blocks only withdrawals from the bank vault. Player transfers, guild deposits, guild treasury withdrawals and shop purchases are all still allowed.
 - After every deposit or refund, check that material's orders oldest first. Fill each one that has enough stock and costs no more than its maximum, otherwise try the next. No partial fills.
 - If the player can't afford a fill, it's skipped, they get one DM, and they keep their place in line.
 - A fill charges the actual cost, reserves the items and DMs the player, who runs `/collect` at a bank terminal. Anything not dispensed stays reserved for them.

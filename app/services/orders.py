@@ -24,7 +24,8 @@ from app.services.terminals import (
     slots_needed_for_withdrawal,
 )
 
-MAX_OPEN_ORDERS = 5
+# A player can have one order that's in any of these states
+UNFINISHED = [OrderStatus.open, OrderStatus.ready, OrderStatus.collecting]
 
 
 @dataclass
@@ -40,6 +41,15 @@ class OrderEvent:
 def _describe(order: PurchaseOrder, material: Material, units: int | None = None) -> str:
     amount = format_amount(order.quantity if units is None else units, material.units_per_ingot)
     return f"{material.name} ({amount})"
+
+
+def _unfinished_order(session: Session, discord_id: str) -> PurchaseOrder | None:
+    """Locked."""
+    return session.scalar(
+        select(PurchaseOrder)
+        .where(PurchaseOrder.discord_id == discord_id, PurchaseOrder.status.in_(UNFINISHED))
+        .with_for_update()
+    )
 
 
 def place_order(session: Session, discord_id: str, mc_id: str, quantity: int, max_total: Decimal) -> int:
@@ -63,12 +73,12 @@ def place_order(session: Session, discord_id: str, mc_id: str, quantity: int, ma
                 f"It needs a maximum of at least ${cost:,.2f}."
             )
 
-    open_orders = session.scalar(
-        select(func.count()).select_from(PurchaseOrder)
-        .where(PurchaseOrder.discord_id == discord_id, PurchaseOrder.status == OrderStatus.open)
-    )
-    if open_orders >= MAX_OPEN_ORDERS:
-        raise ValueError(f"You can have at most {MAX_OPEN_ORDERS} open orders")
+    if existing := _unfinished_order(session, discord_id):
+        raise ValueError(
+            "You already have an open order. Wait for it to fill, or use `/cancel_order` first."
+            if existing.status == OrderStatus.open
+            else "Your last order is still waiting for you. Use `/collect` before placing another."
+        )
 
     order = PurchaseOrder(discord_id=discord_id, mc_id=mc_id, quantity=quantity, max_total=max_total)
     session.add(order)
@@ -76,15 +86,17 @@ def place_order(session: Session, discord_id: str, mc_id: str, quantity: int, ma
     return order.id
 
 
-def cancel_order(session: Session, discord_id: str, order_id: int):
-    order = session.get(PurchaseOrder, order_id, with_for_update=True)
-    if not order or order.discord_id != discord_id:
-        raise ValueError(f"You have no order #{order_id}")
+def cancel_order(session: Session, discord_id: str) -> int:
+    """Returns the cancelled order's ID."""
+    order = _unfinished_order(session, discord_id)
+    if not order:
+        raise ValueError("You have no open order")
     if order.status != OrderStatus.open:
-        raise ValueError("That order has already been filled or cancelled")
+        raise ValueError("Your order has already filled. Use `/collect` to pick it up.")
     order.status    = OrderStatus.cancelled
     order.closed_at = func.now()
     session.commit()
+    return order.id
 
 
 def fill_open_orders(session: Session) -> list[OrderEvent]:
@@ -133,64 +145,56 @@ def _try_to_fill(session: Session, order_id: int) -> OrderEvent | None:
     return OrderEvent(order.id, order.discord_id, True, _describe(order, material), cost)
 
 
-def get_orders(session: Session, discord_id: str) -> list[dict]:
-    """The player's unfinished orders, oldest first, with what each is waiting for."""
-    rows = session.execute(
+def get_order(session: Session, discord_id: str) -> dict | None:
+    """The player's unfinished order, with what it's waiting for."""
+    row = session.execute(
         select(PurchaseOrder, Material)
         .join(Material, Material.mc_id == PurchaseOrder.mc_id)
-        .where(
-            PurchaseOrder.discord_id == discord_id,
-            PurchaseOrder.status.in_([OrderStatus.open, OrderStatus.ready, OrderStatus.collecting]),
-        )
-        .order_by(PurchaseOrder.id)
-    ).all()
+        .where(PurchaseOrder.discord_id == discord_id, PurchaseOrder.status.in_(UNFINISHED))
+    ).first()
+    if not row:
+        return None
 
-    orders = []
-    for order, material in rows:
-        if order.status == OrderStatus.open:
-            description = _describe(order, material)
-            ahead = session.scalar(
-                select(func.count()).select_from(PurchaseOrder).where(
-                    PurchaseOrder.mc_id == order.mc_id,
-                    PurchaseOrder.status == OrderStatus.open,
-                    PurchaseOrder.id < order.id,
-                )
+    order, material = row
+    if order.status == OrderStatus.open:
+        description = _describe(order, material)
+        ahead = session.scalar(
+            select(func.count()).select_from(PurchaseOrder).where(
+                PurchaseOrder.mc_id == order.mc_id,
+                PurchaseOrder.status == OrderStatus.open,
+                PurchaseOrder.id < order.id,
             )
-            if material.current_supply < order.quantity:
-                waiting_for = "stock"
-            elif (cost := _withdrawal_cost(material, order.quantity)) > order.max_total:
-                waiting_for = f"price (now ${cost:,.2f})"
-            else:
-                waiting_for = f"your balance to reach ${cost:,.2f}"
+        )
+        if material.current_supply < order.quantity:
+            waiting_for = "stock"
+        elif (cost := _withdrawal_cost(material, order.quantity)) > order.max_total:
+            waiting_for = f"price (now ${cost:,.2f})"
         else:
-            description, ahead, waiting_for = _describe(order, material, order.uncollected), 0, None
-        orders.append({
-            "id": order.id,
-            "status": order.status,
-            "description": description,
-            "max_total": order.max_total,
-            "cost": order.cost,
-            "ahead": ahead,
-            "waiting_for": waiting_for,
-        })
-    return orders
+            waiting_for = f"your balance to reach ${cost:,.2f}"
+    else:
+        description, ahead, waiting_for = _describe(order, material, order.uncollected), 0, None
+    return {
+        "id": order.id,
+        "status": order.status,
+        "description": description,
+        "max_total": order.max_total,
+        "cost": order.cost,
+        "ahead": ahead,
+        "waiting_for": waiting_for,
+    }
 
 
-async def collect_order(session: Session, discord_id: str, terminal_id: int, order_id: int | None = None) -> str:
-    """Dispenses a filled order: the given one, or the player's oldest. Returns its description."""
+async def collect_order(session: Session, discord_id: str, terminal_id: int) -> str:
+    """Dispenses the player's filled order. Returns its description."""
     check_bank_terminal(session, terminal_id)
 
-    query = select(PurchaseOrder).where(
-        PurchaseOrder.discord_id == discord_id, PurchaseOrder.status == OrderStatus.ready
-    )
-    if order_id is not None:
-        query = query.where(PurchaseOrder.id == order_id)
-    order = session.scalar(query.order_by(PurchaseOrder.id).limit(1).with_for_update())
+    order = _unfinished_order(session, discord_id)
     if not order:
-        raise ValueError(
-            "You have no filled orders to collect" if order_id is None
-            else f"You have no filled order #{order_id} to collect"
-        )
+        raise ValueError("You have no order to collect")
+    if order.status == OrderStatus.open:
+        raise ValueError("Your order hasn't filled yet. See `/orders`.")
+    if order.status == OrderStatus.collecting:
+        raise ValueError("Your order is already being dispensed")
 
     description = _describe(order, get_material(session, order.mc_id), order.uncollected)
     order.status = OrderStatus.collecting

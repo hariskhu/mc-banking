@@ -75,7 +75,7 @@ from app.services.orders import (
     cancel_order,
     collect_order,
     fill_open_orders,
-    get_orders,
+    get_order,
     get_reserved,
     place_order,
 )
@@ -1443,7 +1443,7 @@ async def order_cmd(
         try:
             units    = quantity * get_material(session, material.value).units_per_ingot
             order_id = place_order(session, discord_id, material.value, units, maximum)
-            [order]  = [o for o in get_orders(session, discord_id) if o["id"] == order_id]
+            order    = get_order(session, discord_id)
         except ValueError as e:
             await interaction.followup.send(str(e))
             return
@@ -1452,8 +1452,8 @@ async def order_cmd(
         title=f"📝 Order #{order_id} Placed",
         description=(
             f"**{order['description']}** for at most **${maximum:,.2f}**.\n\n"
-            f"You'll be charged when it fills, and sent a DM. Until then your money is yours to spend, "
-            f"but you can't use `/withdraw` unless you cancel the order."
+            f"You'll be charged when it fills, and sent a DM. Until then you can still spend and transfer "
+            f"money, but you can't use `/withdraw` unless you cancel the order."
         ),
         color=discord.Color.blue(),
     )
@@ -1462,54 +1462,51 @@ async def order_cmd(
     # on_app_command_completion fills it right away if it already can be
 
 
-@tree.command(name="orders", description="View your purchase orders")
+@tree.command(name="orders", description="View your purchase order")
 async def orders_cmd(interaction: discord.Interaction):
     await interaction.response.defer()
 
     with SessionLocal() as session:
-        orders = get_orders(session, str(interaction.user.id))
+        order = get_order(session, str(interaction.user.id))
 
-    if not orders:
-        await interaction.followup.send("You have no purchase orders.")
+    if not order:
+        await interaction.followup.send("You have no purchase order.")
         return
 
-    lines = []
-    for o in orders:
-        if o["status"] == OrderStatus.open:
-            state = f"up to ${o['max_total']:,.2f}, waiting for {o['waiting_for']}, {o['ahead']} ahead of you"
-        elif o["status"] == OrderStatus.ready:
-            state = "✅ ready to `/collect`"
-        else:
-            state = "being dispensed"
-        lines.append(f"**#{o['id']}** {o['description']}: {state}")
+    if order["status"] == OrderStatus.open:
+        state = (
+            f"Up to **${order['max_total']:,.2f}**\n"
+            f"Waiting for {order['waiting_for']}\n"
+            f"Orders ahead of you: {order['ahead']}"
+        )
+    elif order["status"] == OrderStatus.ready:
+        state = "✅ Filled. Claim a bank terminal and use `/collect`."
+    else:
+        state = "Being dispensed"
 
     await interaction.followup.send(embed=discord.Embed(
-        title="📝 Your Orders",
-        description="\n".join(lines),
+        title=f"📝 Order #{order['id']}",
+        description=f"**{order['description']}**\n{state}",
         color=discord.Color.blue(),
     ))
 
 
-@tree.command(name="cancel_order", description="Cancel an open purchase order")
-@app_commands.describe(order_id="The order's number, from /orders")
-async def cancel_order_cmd(interaction: discord.Interaction, order_id: int):
+@tree.command(name="cancel_order", description="Cancel your open purchase order")
+async def cancel_order_cmd(interaction: discord.Interaction):
     await interaction.response.defer()
 
     with SessionLocal() as session:
         try:
-            cancel_order(session, str(interaction.user.id), order_id)
+            order_id = cancel_order(session, str(interaction.user.id))
         except ValueError as e:
             await interaction.followup.send(str(e))
             return
     await interaction.followup.send(f"Order **#{order_id}** cancelled.")
 
 
-@tree.command(name="collect", description="Collect a filled purchase order from a bank terminal")
-@app_commands.describe(
-    terminal_id="ID of the bank terminal you've claimed",
-    order_id="Which order to collect (default: your oldest)",
-)
-async def collect_cmd(interaction: discord.Interaction, terminal_id: int, order_id: int | None = None):
+@tree.command(name="collect", description="Collect your filled purchase order from a bank terminal")
+@app_commands.describe(terminal_id="ID of the bank terminal you've claimed")
+async def collect_cmd(interaction: discord.Interaction, terminal_id: int):
     await interaction.response.defer()
     discord_id = str(interaction.user.id)
 
@@ -1521,7 +1518,7 @@ async def collect_cmd(interaction: discord.Interaction, terminal_id: int, order_
 
     with SessionLocal() as session:
         try:
-            description = await collect_order(session, discord_id, terminal_id, order_id)
+            description = await collect_order(session, discord_id, terminal_id)
         except ValueError as e:
             await interaction.followup.send(str(e))
             return

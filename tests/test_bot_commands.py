@@ -111,7 +111,7 @@ async def test_order_from_placing_to_collecting(bank, alice, dms):
     await bot.order_cmd.callback(interaction, material(IRON), 1500, "$1,500")
     assert "1,500 ingots" in interaction.sent[-1].embed.description
     await bot.orders_cmd.callback(interaction)
-    assert "waiting for stock, 0 ahead of you" in interaction.sent[-1].embed.description
+    assert "Waiting for stock\nOrders ahead of you: 0" in interaction.sent[-1].embed.description
 
     # It's blocked from withdrawing until then
     spawn = bank.terminal()
@@ -144,10 +144,10 @@ async def test_order_bad_input_and_cancelling(bank, alice, dms):
         await bot.order_cmd.callback(interaction, material(IRON), 1, maximum)
         assert "Invalid" in interaction.sent[-1].text
     await bot.order_cmd.callback(interaction, material(GOLD), 1, "1")
-    await bot.cancel_order_cmd.callback(interaction, 1)
+    await bot.cancel_order_cmd.callback(interaction)
     assert "cancelled" in interaction.sent[-1].text
     await bot.orders_cmd.callback(interaction)
-    assert "no purchase orders" in interaction.sent[-1].text
+    assert "no purchase order" in interaction.sent[-1].text
 
 
 async def test_commands_trigger_filling(bank, alice, dms):
