@@ -28,8 +28,8 @@ Each phase is its own commit with tests, and can start in a fresh session. First
 ## Phase 4: Guild shops
 - Officers and captains use `/shop_create` (name, location; token sent by DM), `/shop_add` (item ID, quantity, price) and `/shop_remove`. This reuses the existing shop terminal and listing tables.
 - New `terminals/shop/shop_terminal.lua`, modelled on `bank_terminal.lua`: same structure (outbox, worker loop, reconnecting) and a similar physical layout, so guilds can build a shop the way the bank is built.
-- **Layout:** monitor on top, storage behind the computer. The storage is generic: whatever inventory is at the back (barrel, chest or Create item vault). Use `peripheral.wrap("back")` for it, not `peripheral.find` by block type as the bank does, because the storage and the output can both be barrels.
-- It reports stock, shows listings on the monitor and dispenses into a separate output barrel, like the bank's.
+- **Layout:** monitor on top, storage behind the computer, output barrel in front. The storage is generic: whatever inventory is at the back (barrel, chest or Create item vault). Use `peripheral.wrap("back")` and `peripheral.wrap("front")`, not `peripheral.find` by block type as the bank does, because the storage and the output can both be barrels.
+- It reports stock, shows listings on the monitor and dispenses into the output barrel.
 - Buyers claim the shop and use `/buy`. The money is held, then goes to the guild treasury once the shop confirms dispensing, or is refunded if it fails. `/find_item` lists price, stock and location.
 - Buying from a shop must stay allowed with open purchase orders. Call `fill_orders()` after anything outside a slash command that changes supply or balances.
 - Guilds control their own computers, so a shop could lie about dispensing. The server sets prices and logs every sale, so a dishonest shop can cheat a buyer but can't create money.
