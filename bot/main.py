@@ -203,29 +203,66 @@ async def on_app_command_error(
 
 # -------- PLAYER/GUILD COMMANDS --------
 
-# @tree.command(name="info", description="Get info about CapitalTwo")
-# async def info(interaction: discord.Interaction):
-#     '''Returns an embed of information about the bot.'''
-#     capitaltwo_desc=(
-#         "CapitalTwo is a bank that will be on the BraxtonCraft 2 Minecraft server powered by ComputerCraft and Create. "
-#         "Money is backed by copper and can be exchanged for other precious metals based on the bank's supply. "
-#         "No verification is necessary to view your balance and other details, just commands in Discord.\n\n"
-#     )
-#     embed = discord.Embed(
-#         title="CapitalTwo Info",
-#         description=capitaltwo_desc,
-#         color=discord.Color.blurple()
-#     )
-#     embed.add_field(name="Exchange Currency 💴", value="The bank holds copper, iron, zinc, brass, and gold, allowing you to withdraw whatever you need.", inline=False)
-#     embed.add_field(name="Send Money 💸", value="Send money to other players instantly.", inline=False)
-#     embed.add_field(name="Guilds 🏛️", value="Create or join a guild to gain access to extra perks and aim to become the wealthiest.", inline=False)
-#     embed.add_field(name="Shop 🛒", value="Buy items from in-game shops using your digital currency.", inline=False)
-
-#     try:
-#         await interaction.response.send_message("Check your DMs!", ephemeral=True)
-#         await interaction.user.send(embed=embed)
-#     except discord.Forbidden:
-#         await interaction.response.send_message("I couldn't DM you! Make sure your DMs are open.", ephemeral=True)
+@tree.command(name="info", description="Learn what CapitalTwo is and how to use it")
+async def info(interaction: discord.Interaction):
+    embed = discord.Embed(
+        title="🏦 Welcome to CapitalTwo",
+        description=(
+            "CapitalTwo is a bank for our Minecraft server. Trade materials for money at in-game terminals, "
+            "then spend it, send it or save it from Discord.\n\n"
+            "**New here?** Use `/register` to open an account, then `/balance` to see your money."
+        ),
+        color=discord.Color.blurple(),
+    )
+    embed.add_field(
+        name="💱 Trade materials",
+        value=(
+            "The bank buys and sells iron, copper, zinc, gold and diamonds. Iron is always **$1** per ingot. "
+            "Other prices rise when the bank is low on a material and fall when it has plenty. "
+            "See `/exchange_rates`."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="📦 Use a bank terminal",
+        value=(
+            "Use `/claim_terminal` with the ID on its monitor. Put items in the barrel to deposit them, "
+            "or use `/withdraw` to buy materials."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="📝 Order ahead",
+        value=(
+            "`/order` buys a material for you once it's in stock at a price you'll accept. "
+            "Pick it up at a bank terminal with `/collect`."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="💸 Send money",
+        value="`/transfer` sends money to another player instantly.",
+        inline=False,
+    )
+    embed.add_field(
+        name="🏛️ Guilds",
+        value="Share a treasury with `/create_guild` or `/join_guild`, and compete on the `/guild_leaderboard`.",
+        inline=False,
+    )
+    embed.add_field(
+        name="🛒 Guild shops",
+        value=(
+            "Search every shop with `/find_item`, then go there, claim it and `/buy`. "
+            "Guild officers and captains can open one with `/shop_create`."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="🎲 Predictions",
+        value="See the current question with `/prediction` and bet on it with `/prediction_bet`.",
+        inline=False,
+    )
+    await interaction.response.send_message(embed=embed)
 
 
 @tree.command(name="register", description="Register for a bank account")

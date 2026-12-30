@@ -1,4 +1,5 @@
 """Discord commands that show prices or amounts, run with a fake interaction."""
+import re
 from types import SimpleNamespace
 
 import discord
@@ -38,6 +39,17 @@ def material(mc_id):
 def alice(bank):
     bank.deposit(bank.player("supplier"), (IRON, 9000), (GOLD, 18_000), (DIAMOND, 400))
     return bank.player("alice", 1000)
+
+
+async def test_info_only_mentions_real_commands():
+    interaction = FakeInteraction()
+    interaction.send_message = interaction.send
+    await bot.info.callback(interaction)
+    embed = interaction.sent[0].embed
+    text = " ".join([embed.description, *fields(embed).values()])
+    mentioned = set(re.findall(r"`/(\w+)`", text))
+    assert "register" in mentioned
+    assert mentioned <= {c.name for c in bot.tree.get_commands()}
 
 
 async def test_exchange_rates(alice):
