@@ -3,12 +3,12 @@
 Each phase is its own commit with tests, and can start in a fresh session. First step: copy this plan to `docs/season-2-plan.md` so new sessions can pick it up.
 
 ## Phase 1: Schema and money bugs (done)
-- **Fresh database.** The app only runs `create_all`, which never alters existing tables. `.env` still points at the AWS database, so I'd export that to a local file before you shut AWS down, then start empty on Neon, with no migration tool.
+- **Fresh database.** The app only runs `create_all`, which never alters existing tables. The new server starts with an empty Neon database, with no migration tool.
 - **Accounts:** replace `owner_id` with separate `player_id` and `guild_id`, exactly one set. This fixes both guild/player ID bugs, which shop payouts would otherwise hit.
 - **Withdrawals:** store the amount paid and send the withdrawal ID to the terminal. Refunds become exact, confirmations match the right withdrawal, and partial dispenses refund what's missing.
 - **Deposits:** today a player can take items out of the barrel before pressing Confirm and still get paid. Change it so the terminal moves the items first, then the bank credits what actually arrived.
 
-## Phase 2: Iron pricing
+## Phase 2: Iron pricing (done)
 - **Iron is fixed at $1 per ingot**, as copper was at $0.01 per nugget. Remove the copper special cases, the inflation multiplier and `zz_sync_copper_supply`.
 - **Units:** prices are stored per ingot, because a $1/9 nugget doesn't fit in cents. Vault counts stay in nuggets; players see and type ingots. Deposits round down and withdrawals round up.
 - **Base price and target supply, in ingots:** copper $0.20 / 16,000; zinc $0.30 / 8,000; gold $5 / 2,000; diamond $20 / 400. Iron gets a 16,000 reserve goal for display only.
@@ -46,8 +46,7 @@ Each phase is its own commit with tests, and can start in a fresh session. First
 - Keep the black box suite passing. Only tests that assume the copper peg get rewritten, and each fixed bug loses its `known_bug` mark.
 - `tests/test_bank_terminal_lua.py` runs the bank terminal against stand-ins for the ComputerCraft APIs. Real peripherals stay unproven until the in-game testing in phase 5. Leave time before launch to fix what that finds.
 
-## Questions for you
-1. **Is a fixed iron price right?** An iron farm then never moves any exchange rate; it just earns $1 per ingot. I recommend this, but if other deposits drain the iron, players must wait for stock.
-2. **Can I wipe the database for the new server?** I've assumed yes.
-3. **Can I read last season's deposit history?** Real haul sizes would replace my guesses for the targets.
-4. **Do all bank terminals share one vault?** I've assumed yes, since supply is tracked as one total.
+## Decisions
+- Iron stays fixed at $1 per ingot, so iron farms never move exchange rates.
+- Last season's database is already gone, so there's no deposit history. The haul sizes behind the supply targets are guesses; adjust `MATERIALS` in `app/services/materials.py` if real hauls differ.
+- All bank terminals share one vault.

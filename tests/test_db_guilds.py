@@ -22,7 +22,7 @@ from app.services.guild import (
     set_member_role,
     transfer_captaincy,
 )
-from scenarios import NOBODY, D, known_bug
+from scenarios import NOBODY, D
 
 CAPTAIN, OFFICER, MEMBER = GuildRole.captain, GuildRole.officer, GuildRole.member
 

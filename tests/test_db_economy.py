@@ -33,13 +33,11 @@ async def test_server_week(bank):
 
     # Day 1: everyone brings materials
     expected = D(0)
-    expected += bank.deposit(supplier, (COPPER, 500_000), (DIAMOND, 150), (IRON, 30_000))["total"]
+    expected += bank.deposit(supplier, (IRON, 45_000), (DIAMOND, 150), (COPPER, 30_000))["total"]
     for player in (alice, bob, carol):
-        expected += bank.deposit(player, (COPPER, 50_000))["total"]
+        expected += bank.deposit(player, (IRON, 4500))["total"]
     assert bank.balance(alice) == 500
-    # Each multi-item deposit may round by up to half a cent
-    assert bank.total_money() == pytest.approx(expected, abs=D("0.01"))
-    expected = bank.total_money()
+    assert bank.total_money() == expected
 
     # Day 2: trading and a guild
     bank.run(player_transfer, alice, bob, D("125.50"))
@@ -65,9 +63,9 @@ async def test_server_week(bank):
 
     # Day 4: one withdrawal goes through, another fails and is refunded
     spawn = bank.terminal()
-    await bank.request(bob, spawn, (COPPER, 10_000))
+    await bank.request(bob, spawn, (IRON, 900))
     expected -= 100
-    failed = await bank.request(carol, spawn, (COPPER, 20_000))
+    failed = await bank.request(carol, spawn, (IRON, 1800))
     assert bank.total_money() == expected - 200
     bank.run(refund_pending_withdrawal, failed)
     assert bank.total_money() == expected

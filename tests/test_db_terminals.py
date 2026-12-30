@@ -17,7 +17,7 @@ from app.services.terminals import (
     set_terminal_active,
     start_deposit,
 )
-from scenarios import COPPER, DIAMOND, IRON, D, as_items
+from scenarios import DIAMOND, IRON, D, as_items
 
 
 def listing(bank):
@@ -86,33 +86,33 @@ def test_unknown_terminal(bank):
 
 @pytest.fixture
 def alice(bank):
-    """Has $1,000, in a bank that holds plenty of copper and diamonds."""
-    bank.deposit(bank.player("supplier"), (COPPER, 200_000), (DIAMOND, 150))
+    """Has $1,000, in a bank that holds plenty of iron and diamonds."""
+    bank.deposit(bank.player("supplier"), (IRON, 18_000), (DIAMOND, 150))
     return bank.player("alice", 1000)
 
 
 async def test_withdrawal_charges_and_tells_the_terminal(bank, alice):
     spawn = bank.terminal(online=False)
     socket = bank.connect(spawn)
-    copper = bank.supply(COPPER)
+    iron = bank.supply(IRON)
 
-    withdrawal = await bank.request(alice, spawn, (COPPER, 500))
+    withdrawal = await bank.request(alice, spawn, (IRON, 45))
 
     assert bank.balance(alice) == 995
-    assert bank.supply(COPPER) == copper - 500
+    assert bank.supply(IRON) == iron - 45
     assert bank.pending() == [withdrawal]
     assert socket.sent == [{
         "type": "dispense",
-        "payload": {"withdrawal_id": withdrawal, "discord_id": alice, "items": as_items([(COPPER, 500)])},
+        "payload": {"withdrawal_id": withdrawal, "discord_id": alice, "items": as_items([(IRON, 45)])},
     }]
 
 
 @pytest.mark.parametrize("problem, items, match", [
-    ("offline", (COPPER, 1), "not currently online"),
-    ("disabled", (COPPER, 1), "inactive"),
-    ("unknown", (COPPER, 1), "not found"),
-    ("shop", (COPPER, 1), "bank terminals"),
-    (None, (COPPER, 150_000), "barrel slots"),
+    ("offline", (IRON, 1), "not currently online"),
+    ("disabled", (IRON, 1), "inactive"),
+    ("unknown", (IRON, 1), "not found"),
+    ("shop", (IRON, 1), "bank terminals"),
+    (None, (IRON, 150_000), "barrel slots"),
     (None, (DIAMOND, 140), "Insufficient funds"),
     (None, (DIAMOND, 151), "Insufficient vault supply"),
 ])
@@ -143,7 +143,7 @@ async def test_withdrawal_can_be_refunded_if_the_terminal_drops_out(bank, alice)
     spawn = bank.terminal(online=False)
     bank.connect(spawn, broken=True)
     with pytest.raises(ConnectionError):
-        await bank.request(alice, spawn, (COPPER, 500))
+        await bank.request(alice, spawn, (IRON, 45))
     [withdrawal] = bank.pending()
     bank.run(refund_pending_withdrawal, withdrawal)
     assert bank.balance(alice) == 1000
@@ -153,8 +153,8 @@ async def test_withdrawal_can_be_refunded_if_the_terminal_drops_out(bank, alice)
 
 async def test_pending_withdrawals_by_terminal(bank, alice):
     spawn, market = bank.terminal("Spawn"), bank.terminal("Market")
-    first = await bank.request(alice, spawn, (COPPER, 1))
-    second = await bank.request(alice, market, (COPPER, 2))
+    first = await bank.request(alice, spawn, (IRON, 1))
+    second = await bank.request(alice, market, (IRON, 2))
     read = lambda ws: [(w.id, w.discord_id, w.terminal_id) for w in ws]
     assert bank.run(get_pending_withdrawals, read=read) == [
         (first, alice, spawn), (second, alice, market),
@@ -163,7 +163,7 @@ async def test_pending_withdrawals_by_terminal(bank, alice):
 
 
 async def test_refund_happens_once(bank, alice):
-    withdrawal = await bank.request(alice, bank.terminal(), (COPPER, 500))
+    withdrawal = await bank.request(alice, bank.terminal(), (IRON, 45))
     refunded = bank.run(refund_pending_withdrawal, withdrawal, read=lambda w: w.discord_id)
     assert refunded == alice
     assert (bank.balance(alice), bank.pending()) == (1000, [])
@@ -186,11 +186,11 @@ async def test_refund_returns_exactly_what_was_paid(bank, alice):
     assert bank.balance(alice) == 1000
 
 
-async def test_refund_puts_copper_back(bank, alice):
-    before = bank.supply(COPPER)
-    withdrawal = await bank.request(alice, bank.terminal(), (COPPER, 500))
+async def test_refund_puts_iron_back(bank, alice):
+    before = bank.supply(IRON)
+    withdrawal = await bank.request(alice, bank.terminal(), (IRON, 45))
     bank.run(refund_pending_withdrawal, withdrawal)
-    assert bank.supply(COPPER) == before
+    assert bank.supply(IRON) == before
 
 
 def test_refund_unknown_withdrawal(bank):
@@ -200,7 +200,7 @@ def test_refund_unknown_withdrawal(bank):
 
 async def test_stale_cleanup_only_refunds_old_withdrawals(bank, alice):
     spawn = bank.terminal()
-    made = [await bank.request(alice, spawn, (COPPER, n)) for n in (100, 200)]
+    made = [await bank.request(alice, spawn, (IRON, n)) for n in (9, 18)]
     read = lambda ws: [w.id for w in ws]
 
     assert bank.run(fail_stale_withdrawals, read=read) == []
@@ -215,20 +215,20 @@ async def test_stale_cleanup_only_refunds_old_withdrawals(bank, alice):
 
 async def test_full_dispense_refunds_nothing(bank, alice):
     spawn = bank.terminal()
-    withdrawal = await bank.request(alice, spawn, (COPPER, 500))
-    result = bank.run(confirm_withdrawal, spawn, withdrawal, as_items([(COPPER, 500)]))
+    withdrawal = await bank.request(alice, spawn, (IRON, 45))
+    result = bank.run(confirm_withdrawal, spawn, withdrawal, as_items([(IRON, 45)]))
     assert result == (alice, 0)
     assert (bank.balance(alice), bank.pending()) == (995, [])
 
 
 async def test_partial_dispense_refunds_what_is_missing(bank, alice):
-    spawn, before = bank.terminal(), bank.supply(COPPER)
-    withdrawal = await bank.request(alice, spawn, (COPPER, 500), (DIAMOND, 2))
+    spawn, before = bank.terminal(), bank.supply(IRON)
+    withdrawal = await bank.request(alice, spawn, (IRON, 45), (DIAMOND, 2))
     diamonds_cost = 995 - bank.balance(alice)
-    _, refund = bank.run(confirm_withdrawal, spawn, withdrawal, as_items([(DIAMOND, 2), (COPPER, 200)]))
+    _, refund = bank.run(confirm_withdrawal, spawn, withdrawal, as_items([(DIAMOND, 2), (IRON, 18)]))
     assert abs(refund - 3) <= D("0.01")
     assert bank.balance(alice) == 995 - diamonds_cost + refund
-    assert bank.supply(COPPER) == before - 200
+    assert bank.supply(IRON) == before - 18
 
 
 async def test_nothing_dispensed_refunds_everything(bank, alice):
@@ -240,11 +240,11 @@ async def test_nothing_dispensed_refunds_everything(bank, alice):
 
 async def test_reports_settle_the_right_withdrawal_once(bank, alice):
     spawn, market = bank.terminal("Spawn"), bank.terminal("Market")
-    first = await bank.request(alice, spawn, (COPPER, 100))
-    second = await bank.request(alice, spawn, (COPPER, 200))
+    first = await bank.request(alice, spawn, (IRON, 9))
+    second = await bank.request(alice, spawn, (IRON, 18))
     with pytest.raises(AlreadySettled, match="another terminal"):
         bank.run(confirm_withdrawal, market, first, [])
-    bank.run(confirm_withdrawal, spawn, first, as_items([(COPPER, 100)]))
+    bank.run(confirm_withdrawal, spawn, first, as_items([(IRON, 9)]))
     assert bank.pending() == [second]
     with pytest.raises(AlreadySettled, match="already"):
         bank.run(confirm_withdrawal, spawn, first, [])
@@ -257,14 +257,14 @@ def test_deposit_pays_for_what_was_collected(bank):
     alice, spawn = bank.player("alice"), bank.terminal()
     deposit = bank.run(start_deposit, alice, spawn)
     assert bank.balance(alice) == 0
-    result = bank.run(complete_deposit, spawn, deposit, as_items([(COPPER, 300)]))
+    result = bank.run(complete_deposit, spawn, deposit, as_items([(IRON, 27)]))
     assert (result["discord_id"], result["total"]) == (alice, 3)
-    assert (bank.balance(alice), bank.supply(COPPER)) == (3, 300)
+    assert (bank.balance(alice), bank.supply(IRON)) == (3, 27)
 
 
 def test_deposit_is_credited_once(bank):
     alice, spawn, market = bank.player("alice"), bank.terminal("Spawn"), bank.terminal("Market")
-    deposit, items = bank.run(start_deposit, alice, spawn), as_items([(COPPER, 300)])
+    deposit, items = bank.run(start_deposit, alice, spawn), as_items([(IRON, 27)])
     with pytest.raises(AlreadySettled, match="not found"):
         bank.run(complete_deposit, market, deposit, items)
     bank.run(complete_deposit, spawn, deposit, items)
@@ -291,5 +291,5 @@ def test_uncredited_deposit_can_be_retried(bank):
     with pytest.raises(ValueError, match="Unknown material") as error:
         bank.run(complete_deposit, spawn, deposit, as_items([("minecraft:dirt", 1)]))
     assert not isinstance(error.value, AlreadySettled)
-    bank.run(complete_deposit, spawn, deposit, as_items([(COPPER, 100)]))
+    bank.run(complete_deposit, spawn, deposit, as_items([(IRON, 9)]))
     assert bank.balance(alice) == 1

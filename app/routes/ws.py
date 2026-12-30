@@ -5,8 +5,8 @@ from app.ws.manager import manager
 from bot.main import client
 from bot.cogs.ui.terminal_views import DepositConfirmView
 from app.services.terminals import AlreadySettled, complete_deposit, confirm_withdrawal
-from app.services.materials import _get_copper, _integrated_value, get_material
-from decimal import Decimal, ROUND_HALF_UP
+from app.services.materials import format_amount, get_material, quote_deposit
+from decimal import Decimal
 import json
 import logging
 import discord as discord_lib
@@ -86,33 +86,18 @@ async def handle_terminal_message(terminal_id: int, data: dict):
 
         with SessionLocal() as session:
             try:
-                copper    = _get_copper(session)
                 breakdown = []
-                total     = Decimal("0")
-
                 for item in items:
-                    mc_id    = item["mc_id"]
                     quantity = int(item["quantity"])
                     if quantity <= 0:
                         continue
-
-                    if mc_id == "create:copper_nugget":
-                        value = Decimal("0.01") * quantity
-                        name  = "Copper Nugget"
-                    else:
-                        material = get_material(session, mc_id)
-                        value    = _integrated_value(material, copper, quantity, withdrawing=False)
-                        value    = value.quantize(Decimal("0.01"), ROUND_HALF_UP)
-                        name     = material.name
-
-                    total += value
+                    material = get_material(session, item["mc_id"])
                     breakdown.append({
-                        "material": name,
-                        "quantity": quantity,
-                        "value":    value,
+                        "material": material.name,
+                        "amount":   format_amount(quantity, material.units_per_ingot),
+                        "value":    quote_deposit(session, item["mc_id"], quantity),
                     })
-
-                total = total.quantize(Decimal("0.01"), ROUND_HALF_UP)
+                total = sum((b["value"] for b in breakdown), Decimal("0"))
 
             except Exception as e:
                 await manager.send(terminal_id, {
@@ -123,7 +108,7 @@ async def handle_terminal_message(terminal_id: int, data: dict):
                 return
 
         lines = [
-            f"**{b['material']}** x{b['quantity']:,} — **${b['value']:,.2f}**"
+            f"**{b['material']}** ({b['amount']}): **${b['value']:,.2f}**"
             for b in breakdown
         ]
         embed = discord_lib.Embed(
@@ -201,7 +186,10 @@ async def handle_deposit_complete(terminal_id: int, payload: dict):
         return
 
     if result["breakdown"]:
-        lines = [f"**{b['material']}** x{b['quantity']:,}: **${b['value']:,.2f}**" for b in result["breakdown"]]
+        lines = [
+            f"**{b['material']}** ({format_amount(b['quantity'], b['units_per_ingot'])}): **${b['value']:,.2f}**"
+            for b in result["breakdown"]
+        ]
         embed = discord_lib.Embed(
             title="✅ Deposit Confirmed",
             description="\n".join(lines) + f"\n\n**${result['total']:,.2f}** has been credited to your account.",

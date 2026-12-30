@@ -6,7 +6,6 @@ from discord import app_commands
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 from dotenv import load_dotenv
 from app.database import SessionLocal
-from sqlalchemy import select, func
 from app.ws.manager import manager
 from app.models.terminal import TerminalType
 from app.services.banking import (
@@ -19,7 +18,6 @@ from app.services.banking import (
     guild_withdraw,
     admin_change_player_bal,
     update_username,
-    Account,
 )
 from app.models.guild import GuildRole
 from app.services.guild import (
@@ -52,7 +50,9 @@ from app.services.materials import (
     get_all_spot_prices,
     process_deposit,
     process_withdrawal,
-    Material,
+    format_amount,
+    get_material,
+    quote_withdrawal,
 )
 from bot.cogs.ui.guild_views import (
     GuildJoinRequestView,
@@ -94,12 +94,13 @@ client = discord.Client(intents=intents)
 tree   = app_commands.CommandTree(client)
 GUILD  = discord.Object(id=GUILD_ID)
 
+# Players type amounts in ingots (or diamonds)
 material_choices = [
-    app_commands.Choice(name="Copper Nugget", value="create:copper_nugget"),
-    app_commands.Choice(name="Zinc Nugget",   value="create:zinc_nugget"),
-    app_commands.Choice(name="Iron Nugget",   value="minecraft:iron_nugget"),
-    app_commands.Choice(name="Gold Nugget",   value="minecraft:gold_nugget"),
-    app_commands.Choice(name="Diamond",       value="minecraft:diamond"),
+    app_commands.Choice(name="Iron Ingot",   value="minecraft:iron_nugget"),
+    app_commands.Choice(name="Copper Ingot", value="create:copper_nugget"),
+    app_commands.Choice(name="Zinc Ingot",   value="create:zinc_nugget"),
+    app_commands.Choice(name="Gold Ingot",   value="minecraft:gold_nugget"),
+    app_commands.Choice(name="Diamond",      value="minecraft:diamond"),
 ]
 
 # Intercept interactions to log commands
@@ -1062,25 +1063,13 @@ async def exchange_rates_cmd(interaction: discord.Interaction):
             await interaction.followup.send(str(e))
             return
 
-    copper = next((r for r in rates if r["mc_id"] == "create:copper_nugget"), None)
-    others = sorted(
-        [r for r in rates if r["mc_id"] != "create:copper_nugget"],
-        key=lambda r: r["spot_price"],
-        reverse=True,
-    )
-
     lines = []
-    for r in others:
-        factor = r["spot_price"] / Decimal("0.01")
-        lines.append(
-            f"**{r['name']}** — ${r['spot_price']:,.2f} ({factor:,.1f}x) "
-            f"| Supply: {r['current_supply']:,}"
-        )
-
-    if copper:
-        lines.append(
-            f"**Copper Nugget** — $0.01 *(base currency)* | Supply: {copper['current_supply']:,}"
-        )
+    for r in sorted(rates, key=lambda r: r["spot_price"], reverse=True):
+        unit   = "per ingot" if r["units_per_ingot"] > 1 else "each"
+        price  = f"${r['spot_price']:,.2f} {unit}"
+        supply = f"{r['current_supply'] // r['units_per_ingot']:,}"
+        fixed  = " *(fixed)*" if r["fixed_price"] else ""
+        lines.append(f"**{r['name']}**: {price}{fixed} | Supply: {supply}")
 
     embed = discord.Embed(
         title="📊 Exchange Rates",
@@ -1093,7 +1082,7 @@ async def exchange_rates_cmd(interaction: discord.Interaction):
 # Admin commands
 
 @tree.command(name="zz_sim_deposit", description="[ADMIN] Simulate a material deposit")
-@app_commands.describe(member="Player to deposit for", material="Material to deposit", quantity="Quantity to deposit")
+@app_commands.describe(member="Player to deposit for", material="Material to deposit", quantity="Ingots (or diamonds) to deposit")
 @app_commands.choices(material=material_choices)
 @app_commands.check(is_admin)
 async def zz_sim_deposit(interaction: discord.Interaction, member: discord.Member, material: app_commands.Choice[str], quantity: int):
@@ -1105,10 +1094,11 @@ async def zz_sim_deposit(interaction: discord.Interaction, member: discord.Membe
 
     with SessionLocal() as session:
         try:
+            units = get_material(session, material.value).units_per_ingot
             result = process_deposit(
                 session,
                 str(member.id),
-                [{"mc_id": material.value, "quantity": quantity}]
+                [{"mc_id": material.value, "quantity": quantity * units}]
             )
         except ValueError as e:
             await interaction.followup.send(str(e))
@@ -1121,16 +1111,16 @@ async def zz_sim_deposit(interaction: discord.Interaction, member: discord.Membe
         color=discord.Color.green(),
     )
     embed.add_field(name="Material", value=b["material"], inline=True)
-    embed.add_field(name="Quantity", value=f"{quantity:,}", inline=True)
+    embed.add_field(name="Quantity", value=format_amount(b["quantity"], b["units_per_ingot"]), inline=True)
     embed.add_field(name="Value", value=f"**${b['value']:,.2f}**", inline=True)
-    embed.add_field(name="New Supply", value=f"{b['new_supply']:,}", inline=True)
+    embed.add_field(name="New Supply", value=format_amount(b["new_supply"], b["units_per_ingot"]), inline=True)
     embed.add_field(name="New Spot Price", value=f"${b['spot_price']:,.2f}", inline=True)
     embed.add_field(name="Total Credited", value=f"**${result['total']:,.2f}**", inline=False)
     await interaction.followup.send(embed=embed)
 
 
 @tree.command(name="zz_sim_withdrawal", description="[ADMIN] Simulate a material withdrawal")
-@app_commands.describe(member="Player to withdraw for", material="Material to withdraw", quantity="Quantity to withdraw")
+@app_commands.describe(member="Player to withdraw for", material="Material to withdraw", quantity="Ingots (or diamonds) to withdraw")
 @app_commands.choices(material=material_choices)
 @app_commands.check(is_admin)
 async def zz_sim_withdrawal(interaction: discord.Interaction, member: discord.Member, material: app_commands.Choice[str], quantity: int):
@@ -1142,10 +1132,11 @@ async def zz_sim_withdrawal(interaction: discord.Interaction, member: discord.Me
 
     with SessionLocal() as session:
         try:
+            units = get_material(session, material.value).units_per_ingot
             result = process_withdrawal(
                 session,
                 str(member.id),
-                [{"mc_id": material.value, "quantity": quantity}]
+                [{"mc_id": material.value, "quantity": quantity * units}]
             )
         except ValueError as e:
             await interaction.followup.send(str(e))
@@ -1158,9 +1149,9 @@ async def zz_sim_withdrawal(interaction: discord.Interaction, member: discord.Me
         color=discord.Color.red(),
     )
     embed.add_field(name="Material", value=b["material"], inline=True)
-    embed.add_field(name="Quantity", value=f"{quantity:,}", inline=True)
+    embed.add_field(name="Quantity", value=format_amount(b["quantity"], b["units_per_ingot"]), inline=True)
     embed.add_field(name="Cost", value=f"**${b['cost']:,.2f}**", inline=True)
-    embed.add_field(name="New Supply", value=f"{b['new_supply']:,}", inline=True)
+    embed.add_field(name="New Supply", value=format_amount(b["new_supply"], b["units_per_ingot"]), inline=True)
     embed.add_field(name="New Spot Price", value=f"${b['spot_price']:,.2f}", inline=True)
     embed.add_field(name="Total Debited", value=f"**${result['total_cost']:,.2f}**", inline=False)
     await interaction.followup.send(embed=embed)
@@ -1189,13 +1180,13 @@ async def zz_bank_supply(interaction: discord.Interaction, ephemeral: bool = Fal
         bar_filled = min(int(supply_pct / 10), 10)
         oversupply = supply_pct > 100
         bar = "█" * bar_filled + ("░" * (10 - bar_filled) if not oversupply else "")
-        supply_str = f"{r['current_supply']:,} / {r['ideal_supply']:,}"
+        supply_str = f"{r['current_supply'] // r['units_per_ingot']:,} / {r['ideal_supply'] // r['units_per_ingot']:,}"
 
         embed.add_field(
             name=r["name"],
             value=(
                 f"`{bar}` {supply_pct:.1f}%{'  ⚠️ OVERSUPPLIED' if oversupply else ''}\n"
-                f"{r['current_supply']:,} / {r['ideal_supply']:,}\n"
+                f"{supply_str}\n"
                 f"Spot: **${r['spot_price']:,.2f}**"
             ),
             inline=True,
@@ -1206,41 +1197,6 @@ async def zz_bank_supply(interaction: discord.Interaction, ephemeral: bool = Fal
     else:
         await interaction.followup.send("Check your DMs!", ephemeral=True)
         await interaction.user.send(embed=embed)
-
-@tree.command(name="zz_sync_copper_supply", description="[ADMIN] Sync copper vault supply to total money in economy")
-@app_commands.check(is_admin)
-async def zz_sync_copper_supply(interaction: discord.Interaction):
-    await interaction.response.defer()
-
-    with SessionLocal() as session:
-        try:
-            # Sum all account balances
-            total_money = session.scalar(
-                select(func.sum(Account.balance))
-            ) or Decimal("0")
-
-            # Convert dollars to copper nuggets (1 nugget = $0.01)
-            total_nuggets = int((total_money / Decimal("0.01")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-
-            copper = session.scalar(
-                select(Material).where(Material.mc_id == "create:copper_nugget")
-            )
-            if not copper:
-                await interaction.followup.send("Copper not found in materials table.")
-                return
-
-            old_supply = copper.current_supply
-            copper.current_supply = total_nuggets
-            session.commit()
-
-            await interaction.followup.send(
-                f"Copper supply synced.\n"
-                f"Total money in economy: **${total_money:,.2f}**\n"
-                f"Old supply: **{old_supply:,}** nuggets\n"
-                f"New supply: **{total_nuggets:,}** nuggets"
-            )
-        except Exception as e:
-            await interaction.followup.send(str(e))
 
 @tree.command(name="claim_terminal", description="Claim a bank terminal to make a deposit")
 @app_commands.describe(terminal_id="ID of the bank terminal")
@@ -1326,7 +1282,7 @@ async def release_claim_cmd(interaction: discord.Interaction, terminal_id: int):
 
 
 @tree.command(name="withdraw", description="Withdraw materials from the bank terminal")
-@app_commands.describe(terminal_id="ID of the bank terminal to withdraw from")
+@app_commands.describe(terminal_id="ID of the bank terminal to withdraw from", quantity="Ingots (or diamonds) to withdraw")
 @app_commands.choices(material=material_choices)
 async def withdraw_cmd(
     interaction: discord.Interaction,
@@ -1354,24 +1310,12 @@ async def withdraw_cmd(
         return
 
     with SessionLocal() as session:
-        from app.services.materials import _get_copper, _integrated_value, get_material
-        from decimal import Decimal, ROUND_HALF_UP
         try:
-            mc_id  = material.value
-            copper = _get_copper(session)
-
-            if mc_id == "create:copper_nugget":
-                cost = Decimal("0.01") * quantity
-            else:
-                mat = get_material(session, mc_id)
-                if mat.current_supply < quantity:
-                    await interaction.followup.send(
-                        f"Insufficient vault supply of **{mat.name}** "
-                        f"(have {mat.current_supply:,}, need {quantity:,})."
-                    )
-                    return
-                cost = _integrated_value(mat, copper, quantity, withdrawing=True)
-                cost = cost.quantize(Decimal("0.01"), ROUND_HALF_UP)
+            mat   = get_material(session, material.value)
+            units = quantity * mat.units_per_ingot
+            mat_name = mat.name
+            amount_text = format_amount(units, mat.units_per_ingot)
+            cost  = quote_withdrawal(session, material.value, units)
 
             bal = get_player_bal(session, discord_id)
             if bal < cost:
@@ -1389,8 +1333,8 @@ async def withdraw_cmd(
         title="💸 Withdrawal Confirmation",
         color=discord.Color.orange(),
     )
-    embed.add_field(name="Material", value=material.name,      inline=True)
-    embed.add_field(name="Quantity", value=f"{quantity:,}",     inline=True)
+    embed.add_field(name="Material", value=mat_name,           inline=True)
+    embed.add_field(name="Quantity", value=amount_text,         inline=True)
     embed.add_field(name="Cost",     value=f"**${cost:,.2f}**", inline=True)
     embed.add_field(name="Terminal", value=f"#{terminal_id}",   inline=True)
     embed.set_footer(text="You have 60 seconds to confirm. Collect items from the terminal barrel.")
@@ -1398,7 +1342,7 @@ async def withdraw_cmd(
     view = WithdrawalConfirmView(
         discord_id=discord_id,
         terminal_id=terminal_id,
-        items=[{"mc_id": material.value, "quantity": quantity}],
+        items=[{"mc_id": material.value, "quantity": units}],
         total_cost=cost,
         timeout=60,
     )

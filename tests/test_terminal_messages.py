@@ -5,7 +5,7 @@ from app.routes import ws
 from app.services.terminals import start_deposit
 from app.ws.manager import manager
 from bot.cogs.ui.terminal_views import DepositConfirmView
-from scenarios import COPPER, as_items
+from scenarios import IRON, as_items
 
 
 @pytest.fixture
@@ -24,7 +24,7 @@ async def test_deposit_report_is_acknowledged_every_time_but_paid_once(bank, dms
     socket = bank.connect(spawn)
     deposit = bank.run(start_deposit, alice, spawn)
     report = {"type": "deposit_complete", "payload": {
-        "key": "deposit:1", "deposit_id": deposit, "items": as_items([(COPPER, 300)]),
+        "key": "deposit:1", "deposit_id": deposit, "items": as_items([(IRON, 27)]),
     }}
     await ws.handle_terminal_message(spawn, report)
     await ws.handle_terminal_message(spawn, report)
@@ -47,8 +47,8 @@ async def test_deposit_that_cannot_be_credited_is_not_acknowledged(bank, dms):
 
 async def test_failed_dispense_refunds_and_tells_the_player(bank, dms):
     alice, spawn = bank.player("alice", 10), bank.terminal()
-    bank.deposit(alice, (COPPER, 1000))
-    withdrawal = await bank.request(alice, spawn, (COPPER, 500))
+    bank.deposit(alice, (IRON, 90))
+    withdrawal = await bank.request(alice, spawn, (IRON, 45))
     # An empty Lua table is sent as {}
     await ws.handle_terminal_message(spawn, {"type": "dispense_confirm", "payload": {
         "key": "withdrawal:1", "withdrawal_id": withdrawal, "items": {}, "reason": "the barrel is too full",
@@ -91,7 +91,7 @@ class FakeInteraction:
 
 
 async def press_confirm(discord_id, terminal_id):
-    view = DepositConfirmView(discord_id, terminal_id, as_items([(COPPER, 9999)]), total=99)
+    view = DepositConfirmView(discord_id, terminal_id, as_items([(IRON, 9999)]), total=99)
     interaction = FakeInteraction()
     await view.confirm.callback(interaction)
     return interaction.message
@@ -108,7 +108,7 @@ async def test_confirming_pays_only_once_the_items_are_collected(bank, dms):
     assert bank.balance(alice) == 0
 
     await ws.handle_terminal_message(spawn, {"type": "deposit_complete", "payload": {
-        "key": "k", "deposit_id": accepted["payload"]["deposit_id"], "items": as_items([(COPPER, 100)]),
+        "key": "k", "deposit_id": accepted["payload"]["deposit_id"], "items": as_items([(IRON, 9)]),
     }})
     assert (bank.balance(alice), message.title, dms) == (1, "✅ Deposit Confirmed", [])
     assert manager.get_claimant(spawn) is None

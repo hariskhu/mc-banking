@@ -15,7 +15,7 @@ from app.services.banking import (
     register_player,
     update_username,
 )
-from scenarios import NOBODY, D, known_bug
+from scenarios import NOBODY, D
 
 NOT_POSITIVE = [D("0"), D("-5")]
 
