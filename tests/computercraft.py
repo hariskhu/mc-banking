@@ -10,8 +10,8 @@ STUBS = """
 SENT, LOOPS, THREADS, WS = {}, {}, {}, nil
 local function inventory(name)
     local inv = { name = name, slots = {}, on_push = nil }
-    function inv.size() return 27 end
-    function inv.getItemDetail(slot) return { maxCount = inv.slots[slot].max or 64 } end
+    function inv.size() return name == "vault" and 1620 or 27 end
+    function inv.getItemDetail(slot) local s = inv.slots[slot]; return s and { name = s.name, maxCount = s.max or 64 } end
     function inv.list()
         local copy = {}
         for slot, item in pairs(inv.slots) do copy[slot] = { name = item.name, count = item.count, nbt = item.nbt } end
@@ -20,8 +20,19 @@ local function inventory(name)
     function inv.pushItems(target, slot, limit)
         local item, to = inv.slots[slot], INV[target]
         if not item or to.full then return 0 end
-        local n = math.min(item.count, limit or item.count)
-        table.insert(to.slots, { name = item.name, count = n, nbt = item.nbt })
+        local left = math.min(item.count, limit or item.count)
+        local n, max = 0, item.max or 64
+        for i = 1, to.size() do
+            local s = to.slots[i]
+            if left > 0 and (not s or (s.name == item.name and s.nbt == item.nbt and s.count < max)) then
+                if not s then
+                    s = { name = item.name, count = 0, nbt = item.nbt, max = item.max }
+                    to.slots[i] = s
+                end
+                local add = math.min(left, max - s.count)
+                s.count, left, n = s.count + add, left - add, n + add
+            end
+        end
         item.count = item.count - n
         if item.count == 0 then inv.slots[slot] = nil end
         if inv.on_push then inv.on_push() end

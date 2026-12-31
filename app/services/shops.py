@@ -4,6 +4,7 @@ Guilds run their own shop computers, so nothing a shop says is trusted with mone
 the database, and a shop can only release or refund what a buyer already paid.
 """
 import logging
+import math
 import re
 from datetime import timedelta
 from decimal import Decimal, ROUND_DOWN
@@ -21,8 +22,10 @@ from app.services.terminals import (
     AlreadySettled,
     _get_terminal,
     add_shop_listing,
+    check_free_slots,
     create_terminal,
     get_shop_listings,
+    record_free_slots,
     remove_shop_listing,
 )
 from app.ws.manager import manager
@@ -121,10 +124,13 @@ async def send_listings(session: Session, terminal_id: int):
         logger.warning(f"Could not send listings to shop {terminal_id}: {e}")
 
 
-def record_stock(terminal_id: int, stock: list[dict]):
+def record_stock(terminal_id: int, stock: list[dict], free_slots: int | None = None):
     """Kept in memory only. It disappears with the connection, and shops resend it when they reconnect."""
     if conn := manager.connections.get(terminal_id):
         conn.stock = {int(s["listing_id"]): max(int(s["count"]), 0) for s in stock[:MAX_LISTINGS]}
+        conn.stack_sizes = {int(s["listing_id"]): max(int(s.get("stack_size", 64)), 1) for s in stock[:MAX_LISTINGS]}
+        if free_slots is not None:
+            record_free_slots(terminal_id, free_slots)
 
 
 def _stock_of(listing: ShopListing) -> int | None:
@@ -192,6 +198,8 @@ async def buy(session: Session, discord_id: str, listing_id: int, bundles: int =
         raise ValueError("The shop is still counting its stock. Try again in a moment.")
     if stock < quantity:
         raise ValueError(f"The shop only has {stock:,} in stock")
+    stack_size = manager.connections[terminal_id].stack_sizes.get(listing_id, 64)
+    check_free_slots(terminal_id, math.ceil(quantity / stack_size))
 
     price   = (listing.price * bundles).quantize(CENT)
     account = _get_player_account(session, discord_id)

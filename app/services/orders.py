@@ -18,6 +18,7 @@ from app.services.materials import (
 )
 from app.services.terminals import (
     BARREL_SLOTS,
+    check_barrel_space,
     check_bank_terminal,
     refund_pending_withdrawal,
     send_dispense,
@@ -195,6 +196,8 @@ async def collect_order(session: Session, discord_id: str, terminal_id: int) -> 
         raise ValueError("Your order hasn't filled yet. See `/orders`.")
     if order.status == OrderStatus.collecting:
         raise ValueError("Your order is already being dispensed")
+
+    check_barrel_space(terminal_id, [{"mc_id": order.mc_id, "quantity": order.uncollected}])
 
     description = _describe(order, get_material(session, order.mc_id), order.uncollected)
     order.status = OrderStatus.collecting

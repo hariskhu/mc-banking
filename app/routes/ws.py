@@ -4,7 +4,7 @@ from app.models.terminal import Terminal, TerminalType
 from app.ws.manager import manager
 from bot.main import client, fill_orders, notify
 from bot.cogs.ui.terminal_views import DepositConfirmView
-from app.services.terminals import AlreadySettled, complete_deposit, confirm_withdrawal
+from app.services.terminals import AlreadySettled, complete_deposit, confirm_withdrawal, record_free_slots
 from app.services.shops import record_stock, send_listings, settle_purchase
 from app.services.guild import find_guild
 from app.services.materials import format_amount, get_material, is_full, quote_deposit
@@ -67,6 +67,9 @@ async def handle_terminal_message(terminal_id: int, data: dict):
 
     elif msg_type in ("dispense_confirm", "dispense_failed"):
         await handle_dispense_report(terminal_id, payload)
+
+    elif msg_type == "barrel":
+        record_free_slots(terminal_id, payload.get("free_slots", 0))
 
     elif msg_type == "deposit_complete":
         await handle_deposit_complete(terminal_id, payload)
@@ -165,7 +168,7 @@ async def handle_shop_message(terminal_id: int, msg_type: str, payload: dict):
             await send_listings(session, terminal_id)
 
     elif msg_type == "stock":
-        record_stock(terminal_id, _item_list(payload))
+        record_stock(terminal_id, _item_list(payload), payload.get("free_slots"))
 
     elif msg_type == "purchase_complete":
         await handle_purchase_complete(terminal_id, payload)

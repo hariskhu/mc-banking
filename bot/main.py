@@ -70,6 +70,7 @@ from app.services.terminals import (
     get_terminals_by_guild,
     get_pending_withdrawals,
     refund_pending_withdrawal,
+    check_barrel_space,
     check_no_open_orders,
     fail_stale_withdrawals,
 )
@@ -1515,6 +1516,7 @@ async def withdraw_cmd(
             units = quantity * mat.units_per_ingot
             mat_name = mat.name
             amount_text = format_amount(units, mat.units_per_ingot)
+            check_barrel_space(terminal_id, [{"mc_id": material.value, "quantity": units}])
             cost  = quote_withdrawal(session, material.value, units)
 
             bal = get_player_bal(session, discord_id)

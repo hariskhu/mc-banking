@@ -5,12 +5,14 @@ from app.models.terminal import TerminalType
 from app.services.terminals import (
     AlreadySettled,
     cancel_deposit,
+    check_barrel_space,
     complete_deposit,
     confirm_withdrawal,
     create_terminal,
     fail_stale_withdrawals,
     get_all_terminals,
     get_pending_withdrawals,
+    record_free_slots,
     refund_pending_withdrawal,
     regenerate_token,
     request_withdrawal,
@@ -293,3 +295,29 @@ def test_uncredited_deposit_can_be_retried(bank):
     assert not isinstance(error.value, AlreadySettled)
     bank.run(complete_deposit, spawn, deposit, as_items([(IRON, 18)]))
     assert bank.balance(alice) == 1
+
+
+# ── Room in the barrel ───────────────────────────────────────────────────────
+
+async def test_no_charge_when_the_barrel_has_no_room(bank, alice):
+    spawn = bank.terminal()
+    record_free_slots(spawn, 1)
+    with pytest.raises(ValueError, match="needs 2 free slots.*only has 1"):
+        await bank.request(alice, spawn, (DIAMOND, 10))  # a block and a diamond
+    assert (bank.balance(alice), bank.pending()) == (1000, [])
+    record_free_slots(spawn, 2)
+    await bank.request(alice, spawn, (DIAMOND, 10))
+    assert bank.balance(alice) == 600
+
+
+def test_barrel_space_is_only_checked_once_reported(bank):
+    """Terminals running the old program never report it, and still check for themselves."""
+    spawn, full_barrel = bank.terminal(), as_items([(IRON, 81 * 64 * 27)])
+    check_barrel_space(spawn, full_barrel)
+    record_free_slots(spawn, 27)
+    check_barrel_space(spawn, full_barrel)
+    record_free_slots(spawn, 26)
+    with pytest.raises(ValueError, match="only has 26"):
+        check_barrel_space(spawn, full_barrel)
+    bank.connect(spawn)  # a new connection starts over
+    check_barrel_space(spawn, full_barrel)

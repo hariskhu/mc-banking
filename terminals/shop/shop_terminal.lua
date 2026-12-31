@@ -101,10 +101,28 @@ local function count_item(stacks, wanted)
     return total, sample
 end
 
+-- How many fit in a slot: 64 for most items, but 16 for ender pearls and 1 for swords.
+-- Remembered, because looking it up takes a game tick.
+local stack_sizes = {}
+
+local function get_stack_size(wanted, sample)
+    local key = wanted.item_name .. "|" .. (wanted.nbt or "")
+    if not stack_sizes[key] and sample then
+        local detail = storage.getItemDetail(sample)
+        if detail and detail.name == wanted.item_name then stack_sizes[key] = detail.maxCount end
+    end
+    return stack_sizes[key] or 64
+end
+
 local function count_stock()
     local stacks, stock = storage.list(), {}
     for _, listing in ipairs(listings) do
-        table.insert(stock, { listing_id = listing.id, count = (count_item(stacks, listing)) })
+        local count, sample = count_item(stacks, listing)
+        table.insert(stock, {
+            listing_id = listing.id,
+            count      = count,
+            stack_size = get_stack_size(listing, sample),
+        })
     end
     return stock
 end
@@ -121,9 +139,7 @@ local function dispense(wanted, entry)
     local stock, sample = count_item(stacks, wanted)
     if stock < wanted.quantity then return "out_of_stock" end
 
-    local detail     = storage.getItemDetail(sample)
-    local stack_size = detail and detail.maxCount or 64
-    if math.ceil(wanted.quantity / stack_size) > free_output_slots() then return "output_full" end
+    if math.ceil(wanted.quantity / get_stack_size(wanted, sample)) > free_output_slots() then return "output_full" end
 
     local remaining = wanted.quantity
     for slot, stack in pairs(stacks) do
@@ -237,10 +253,11 @@ local function flush_outbox()
 end
 
 local function report_stock()
-    local stock = count_stock()
-    local text  = textutils.serialiseJSON(stock)
+    -- Includes the room in the output, so the server can refuse a sale before charging for it
+    local report = { items = count_stock(), free_slots = free_output_slots() }
+    local text   = textutils.serialiseJSON(report)
     if text ~= stock_sent then
-        send({ type = "stock", payload = { items = stock } })
+        send({ type = "stock", payload = report })
         stock_sent = text
     end
 end

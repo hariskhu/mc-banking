@@ -297,6 +297,36 @@ def check_no_open_orders(session: Session, discord_id: str):
         )
 
 
+def record_free_slots(terminal_id: int, free_slots: int):
+    """Kept in memory only. Terminals resend it when they reconnect."""
+    if conn := manager.connections.get(terminal_id):
+        conn.free_slots = max(int(free_slots), 0)
+
+
+def check_free_slots(terminal_id: int, slots: int):
+    """Raises if the output barrel is known to have too little room.
+
+    The terminal checks again before dispensing, since the barrel may have changed by then.
+    """
+    conn = manager.connections.get(terminal_id)
+    if conn and conn.free_slots is not None and slots > conn.free_slots:
+        raise ValueError(
+            f"That needs {slots} free slot{'' if slots == 1 else 's'} in the output barrel, but it only has "
+            f"{conn.free_slots}. Empty the barrel and try again in a few seconds, or take less at a time."
+        )
+
+
+def check_barrel_space(terminal_id: int, items: list[dict]):
+    """Raises if a withdrawal won't fit in a bank terminal's barrel."""
+    slots = sum(slots_needed_for_withdrawal(item["mc_id"], item["quantity"]) for item in items)
+    if slots > BARREL_SLOTS:
+        raise ValueError(
+            f"Withdrawal requires {slots} barrel slots but a barrel only has {BARREL_SLOTS}. "
+            f"Try withdrawing in smaller amounts."
+        )
+    check_free_slots(terminal_id, slots)
+
+
 async def request_withdrawal(
     session: Session,
     discord_id: str,
@@ -306,15 +336,7 @@ async def request_withdrawal(
     check_bank_terminal(session, terminal_id)
     check_no_open_orders(session, discord_id)
 
-    total_slots = sum(
-        slots_needed_for_withdrawal(item["mc_id"], item["quantity"])
-        for item in items
-    )
-    if total_slots > BARREL_SLOTS:
-        raise ValueError(
-            f"Withdrawal requires {total_slots} barrel slots but a barrel only has {BARREL_SLOTS}. "
-            f"Try withdrawing in smaller amounts."
-        )
+    check_barrel_space(terminal_id, items)
 
     # The charge and its record are saved together, so a crash can't take money without a trace
     charge = charge_withdrawal(session, discord_id, items)

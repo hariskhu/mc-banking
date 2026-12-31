@@ -71,6 +71,23 @@ def test_full_output_allows_for_stack_sizes(shop):
     assert shop.reports()[1]["dispensed"] == 1
 
 
+def test_stock_reports_include_stack_sizes_and_output_space(shop):
+    shop.put("back", (SWORD, 1), max=1)
+    shop.put("front", ("minecraft:dirt", 1))
+    shop.resume("stock")
+    payload = [m["payload"] for m in shop.sent if m["type"] == "stock"][-1]
+    assert {s["listing_id"]: s["stack_size"] for s in payload["items"]} == {4: 64, 5: 1}
+    assert payload["free_slots"] == 26
+
+
+def test_emptying_the_output_is_reported(shop):
+    shop.put("front", ("minecraft:dirt", 1))
+    shop.resume("stock")
+    shop.lua.execute("INV.front.slots = {}")
+    shop.resume("stock")
+    assert [m["payload"]["free_slots"] for m in shop.sent if m["type"] == "stock"] == [27, 26, 27]
+
+
 def test_report_repeats_until_acknowledged(shop):
     shop.put("back", (LOG, 64))
     shop.lua.execute("WS.down = true")

@@ -47,6 +47,12 @@ Each phase is its own commit with tests, and can start in a fresh session. First
 - **Every member gets the same salary each hour**, $5 unless the captain changes it with `/guild_salary` ($0 turns it off). If the treasury can't cover everyone, nobody is paid, and members are told once until a payday succeeds. Hours missed while the bot is down aren't paid back.
 - Payroll has its own `guild_payroll` table, because `create_all` can add tables to the live database but not columns.
 
+## Phase 7: Checking the output barrel before charging (done)
+- **Terminals report how many slots are free in the output barrel**, and shops also report how many of each item fit in a slot. `/withdraw`, `/collect` and `/buy` refuse before any money moves if it won't fit.
+- **The terminal still has the final say**, since the barrel can change after its last report. If it refuses, the player is refunded, or their order stays ready to collect.
+- **The bank plans with the forms really in the vault.** If the vault manager hasn't packed loose ingots into blocks yet, it dispenses nothing instead of part of it.
+- Programs from before this phase still work. They don't report free slots, so only the terminal's own check applies.
+
 ## Storage (Neon's 1 GB limit)
 - **Expected use:** about 10 MB for the season, assuming 50 players making 50 transactions a day for 14 days at roughly 300 bytes each. Paying for storage shouldn't be necessary.
 - **Keep shop stock in memory**, not in the database. Shops report it often, so saving every update would be the main source of bloat. After a bot restart, shops resend it when they reconnect.

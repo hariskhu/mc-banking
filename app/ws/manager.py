@@ -14,6 +14,8 @@ class TerminalConnection:
     claimed_at: datetime | None = None  # for timeout checking
     claim_channel_id: int | None = None  # where to post deposit confirmation
     stock: dict[int, int] = field(default_factory=dict)  # shops only: items in storage by listing ID
+    stack_sizes: dict[int, int] = field(default_factory=dict)  # shops only: how many fit in a slot, by listing ID
+    free_slots: int | None = None  # in the output barrel. None until reported, and older programs never do
 
 class TerminalConnectionManager:
     def __init__(self):

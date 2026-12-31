@@ -16,6 +16,7 @@ from app.models.purchase_order import OrderStatus
 from app.services.terminals import (
     check_no_open_orders,
     confirm_withdrawal,
+    record_free_slots,
     refund_pending_withdrawal,
 )
 from scenarios import COPPER, DIAMOND, GOLD, IRON, NOBODY, D, as_items
@@ -240,6 +241,15 @@ async def test_collect_refused(bank, alice, supplier, filled):
     with pytest.raises(ValueError, match="still ready"):
         await collect(bank, alice, spawn)
     assert statuses(bank, alice) == {filled: OrderStatus.ready}
+
+
+async def test_collecting_needs_room_in_the_barrel(bank, alice, filled):
+    spawn = bank.terminal()
+    record_free_slots(spawn, 1)
+    with pytest.raises(ValueError, match="needs 2 free slots"):
+        await collect(bank, alice, spawn)
+    assert statuses(bank, alice) == {filled: OrderStatus.ready}
+    assert bank.pending() == []
 
 
 # ── Cleanup ──────────────────────────────────────────────────────────────────

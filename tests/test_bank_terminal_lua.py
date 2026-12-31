@@ -6,7 +6,7 @@ from computercraft import Computer
 
 @pytest.fixture
 def computer():
-    return Computer("bank/bank_terminal.lua", ("receiver", "keepalive", "watcher"))
+    return Computer("bank/bank_terminal.lua", ("receiver", "keepalive", "watcher", "barrel"))
 
 
 def amounts(report):
@@ -53,6 +53,48 @@ def test_full_barrel_dispenses_nothing_and_says_why(computer):
     [report] = computer.reports()
     assert amounts(report) == {} and "too full" in report["reason"]
     assert computer.contents("vault") == {"minecraft:diamond": 5}
+
+
+def dispense(computer, ingots, vault):
+    computer.put("vault", *vault)
+    computer.receive("dispense", withdrawal_id=3, discord_id="1",
+                     items=[{"mc_id": "minecraft:iron_nugget", "quantity": ingots * 9}])
+    [report] = computer.reports()
+    return amounts(report).get("minecraft:iron_nugget", 0) // 9, report.get("reason", "")
+
+
+def test_a_barrel_can_be_filled_completely(computer):
+    assert dispense(computer, 27 * 576, [("minecraft:iron_block", 64)] * 30) == (27 * 576, "")
+
+
+def test_one_used_slot_is_enough_to_refuse(computer):
+    computer.put("barrel", ("minecraft:dirt", 1))
+    dispensed, reason = dispense(computer, 27 * 576, [("minecraft:iron_block", 64)] * 30)
+    assert dispensed == 0 and "too full" in reason
+    assert computer.contents("barrel") == {"minecraft:dirt": 1}
+
+
+def test_loose_ingots_that_will_not_fit_are_refused_not_half_dispensed(computer):
+    """As blocks 3,000 ingots take 7 slots, but the vault hasn't made any yet."""
+    dispensed, reason = dispense(computer, 3000, [("minecraft:iron_ingot", 64)] * 60)
+    assert dispensed == 0 and "packed" in reason
+    assert computer.contents("barrel") == {}
+
+
+def test_loose_ingots_that_fit_are_dispensed(computer):
+    blocks_and_ingots = [("minecraft:iron_block", 10)] + [("minecraft:iron_ingot", 64)] * 20
+    assert dispense(computer, 1000, blocks_and_ingots) == (1000, "")
+    assert computer.contents("barrel") == {"minecraft:iron_block": 10, "minecraft:iron_ingot": 910}
+
+
+def test_barrel_space_is_reported_when_it_changes(computer):
+    reports = lambda: [m["payload"]["free_slots"] for m in computer.sent if m["type"] == "barrel"]
+    assert reports() == [27]
+    computer.resume("barrel")
+    computer.put("barrel", ("minecraft:dirt", 1), ("minecraft:dirt", 1))
+    computer.resume("barrel")
+    computer.resume("barrel")
+    assert reports() == [27, 25]
 
 
 def test_report_repeats_until_acknowledged(computer):

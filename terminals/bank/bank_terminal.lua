@@ -29,127 +29,65 @@ if not vault then
 end
 
 -- ── Item dispensing ───────────────────────────────────────────────────────────
--- Maps mc_id to the nugget equivalent count for conversion
-local NUGGET_CONVERSIONS = {
-    ["create:copper_nugget"]    = { nugget = "create:copper_nugget",    per_ingot = 9, per_block = 81  },
-    ["create:zinc_nugget"]      = { nugget = "create:zinc_nugget",      per_ingot = 9, per_block = 81  },
-    ["minecraft:iron_nugget"]   = { nugget = "minecraft:iron_nugget",   per_ingot = 9, per_block = 81  },
-    ["minecraft:gold_nugget"]   = { nugget = "minecraft:gold_nugget",   per_ingot = 9, per_block = 81  },
-    ["minecraft:diamond"]       = { nugget = "minecraft:diamond",       per_ingot = 1, per_block = 9   },
-}
+-- Every item in the vault, by name
+local function count_vault()
+    local counts = {}
+    for _, item in pairs(vault.list()) do
+        counts[item.name] = (counts[item.name] or 0) + item.count
+    end
+    return counts
+end
+
+-- Chooses the biggest forms the vault really has: blocks, then ingots, then nuggets. Takes them out
+-- of counts, so the same ones aren't planned twice. Returns the stacks to move and the slots they need.
+local function plan_dispense(mc_id, quantity, counts)
+    local forms   = COMPRESS_FORMS[mc_id]
+    local choices = { { name = mc_id, units = 1 } }
+    if forms then
+        if forms.ingot then table.insert(choices, 1, { name = forms.ingot, units = forms.per_ingot }) end
+        table.insert(choices, 1, { name = forms.block, units = forms.per_block })
+    end
+
+    local plan, slots, remaining = {}, 0, quantity
+    for _, choice in ipairs(choices) do
+        local count = math.min(math.floor(remaining / choice.units), counts[choice.name] or 0)
+        if count > 0 then
+            table.insert(plan, { name = choice.name, units = choice.units, count = count })
+            counts[choice.name] = counts[choice.name] - count
+            slots     = slots + math.ceil(count / 64)
+            remaining = remaining - count * choice.units
+        end
+    end
+    return plan, slots
+end
 
 -- Calls on_moved(units) after every stack, so a crash partway through is still accounted for
-local function push_items_to_barrel(mc_id, quantity, on_moved)
-    local barrel_name = peripheral.getName(barrel)
-    local forms       = COMPRESS_FORMS[mc_id]
-    local remaining   = quantity
-    local pushed_nuggets = 0
-
-    if not forms then
-        -- Unknown material, push as-is
+local function push_items_to_barrel(plan, on_moved)
+    local barrel_name  = peripheral.getName(barrel)
+    local pushed_units = 0
+    for _, part in ipairs(plan) do
+        local remaining = part.count
         for slot, item in pairs(vault.list()) do
             if remaining <= 0 then break end
-            if item.name == mc_id then
-                local to_push  = math.min(item.count, remaining)
-                local actually = vault.pushItems(barrel_name, slot, to_push)
-                pushed_nuggets = pushed_nuggets + actually
-                on_moved(actually)
-                remaining      = remaining - actually
-            end
-        end
-        return pushed_nuggets
-    end
-
-    -- Push blocks first
-    local blocks_needed = math.floor(remaining / forms.per_block)
-    if blocks_needed > 0 and forms.block then
-        for slot, item in pairs(vault.list()) do
-            if blocks_needed <= 0 then break end
-            if item.name == forms.block then
-                local to_push  = math.min(item.count, blocks_needed)
-                local actually = vault.pushItems(barrel_name, slot, to_push)
-                pushed_nuggets = pushed_nuggets + (actually * forms.per_block)
-                on_moved(actually * forms.per_block)
-                remaining      = remaining - (actually * forms.per_block)
-                blocks_needed  = blocks_needed - actually
+            if item.name == part.name then
+                local actually = vault.pushItems(barrel_name, slot, math.min(item.count, remaining))
+                remaining    = remaining - actually
+                pushed_units = pushed_units + actually * part.units
+                on_moved(actually * part.units)
             end
         end
     end
-
-    -- Push ingots next
-    if forms.ingot then
-        local ingots_needed = math.floor(remaining / forms.per_ingot)
-        if ingots_needed > 0 then
-            for slot, item in pairs(vault.list()) do
-                if ingots_needed <= 0 then break end
-                if item.name == forms.ingot then
-                    local to_push  = math.min(item.count, ingots_needed)
-                    local actually = vault.pushItems(barrel_name, slot, to_push)
-                    pushed_nuggets = pushed_nuggets + (actually * forms.per_ingot)
-                    on_moved(actually * forms.per_ingot)
-                    remaining      = remaining - (actually * forms.per_ingot)
-                    ingots_needed  = ingots_needed - actually
-                end
-            end
-        end
-    end
-
-    -- Push remaining as nuggets/base units
-    if remaining > 0 then
-        for slot, item in pairs(vault.list()) do
-            if remaining <= 0 then break end
-            if item.name == mc_id then
-                local to_push  = math.min(item.count, remaining)
-                local actually = vault.pushItems(barrel_name, slot, to_push)
-                pushed_nuggets = pushed_nuggets + actually
-                on_moved(actually)
-                remaining      = remaining - actually
-            end
-        end
-    end
-
-    return pushed_nuggets
+    return pushed_units
 end
 
-local function slots_needed_for_withdrawal(mc_id, quantity)
-    local forms = COMPRESS_FORMS[mc_id]
-    if not forms then return math.ceil(quantity / 64) end
-
-    local remaining = quantity
-    local slots     = 0
-
-    -- Blocks
-    if forms.block then
-        local blocks = math.floor(remaining / forms.per_block)
-        if blocks > 0 then
-            slots     = slots + math.ceil(blocks / 64)
-            remaining = remaining - (blocks * forms.per_block)
-        end
-    end
-
-    -- Ingots
-    if forms.ingot and remaining > 0 then
-        local ingots = math.floor(remaining / forms.per_ingot)
-        if ingots > 0 then
-            slots     = slots + math.ceil(ingots / 64)
-            remaining = remaining - (ingots * forms.per_ingot)
-        end
-    end
-
-    -- Nuggets/base units
-    if remaining > 0 then
-        slots = slots + math.ceil(remaining / 64)
-    end
-
-    return slots
-end
+local BARREL_SLOTS = 27
 
 local function free_barrel_slots()
     local used = 0
     for slot, item in pairs(barrel.list()) do
         used = used + 1
     end
-    return 27 - used
+    return BARREL_SLOTS - used
 end
 
 -- ── Outbox ────────────────────────────────────────────────────────────────────
@@ -212,23 +150,30 @@ local function remove_report(key)
     end
 end
 
--- Returns all_ok, error message
+-- Returns all_ok, or false and why nothing was dispensed
 local function dispense_items(items, entry)
-    -- Check barrel capacity before dispensing anything
-    local total_slots_needed = 0
-    for _, item in ipairs(items) do
-        total_slots_needed = total_slots_needed + slots_needed_for_withdrawal(item.mc_id, item.quantity)
+    -- Check it all fits before dispensing anything, going by the forms that are really in the vault
+    local counts, plans, total_slots_needed = count_vault(), {}, 0
+    for i, item in ipairs(items) do
+        local plan, slots = plan_dispense(item.mc_id, item.quantity, counts)
+        plans[i] = plan
+        total_slots_needed = total_slots_needed + slots
     end
 
     local free_slots = free_barrel_slots()
     if total_slots_needed > free_slots then
-        print(("Barrel too full: need %d slots, have %d"):format(total_slots_needed, free_slots))
+        print(("Won't fit: need %d slots, have %d"):format(total_slots_needed, free_slots))
+        if total_slots_needed > BARREL_SLOTS then
+            -- The server only asks for what fits as blocks, so the vault manager hasn't made them yet
+            return false, "the vault hasn't packed those into blocks yet, so they won't fit in the barrel. "
+                .. "Wait a minute or take less at a time"
+        end
         return false, "the barrel is too full, please clear it first"
     end
 
     local all_ok = true
-    for _, item in ipairs(items) do
-        local pushed = push_items_to_barrel(item.mc_id, item.quantity, function(units)
+    for i, item in ipairs(items) do
+        local pushed = push_items_to_barrel(plans[i], function(units)
             record_moved(entry, item.mc_id, units)
         end)
         if pushed < item.quantity then
@@ -478,7 +423,7 @@ local function handle_message(msg)
         finish_report(entry)
 
         if err then
-            show_status("Barrel full!", "Please clear", "the barrel.", colors.red)
+            show_status("Won't fit!", "Check Discord", "for details.", colors.red)
         elseif ok then
             show_status("Collect your", "items from the", "barrel!", colors.lime)
         else
@@ -584,6 +529,20 @@ local function barrel_watch_loop()
     end
 end
 
+-- Tells the server how much room the barrel has, so it can refuse before charging anyone
+local free_slots_sent = nil
+
+local function barrel_report_loop()
+    while true do
+        local free_slots = free_barrel_slots()
+        if free_slots ~= free_slots_sent then
+            send({ type = "barrel", payload = { free_slots = free_slots } })
+            free_slots_sent = free_slots
+        end
+        sleep(2)
+    end
+end
+
 local function connection_loop()
     while true do
         show_connecting()
@@ -597,7 +556,7 @@ local function connection_loop()
             print("Connected!")
             show_idle()
             flush_outbox()
-            parallel.waitForAny(receive_loop, keepalive_loop, barrel_watch_loop)
+            parallel.waitForAny(receive_loop, keepalive_loop, barrel_watch_loop, barrel_report_loop)
         end)
 
         if not ok then
@@ -608,6 +567,7 @@ local function connection_loop()
         -- Clean up
         if ws then pcall(ws.close) end
         ws = nil
+        free_slots_sent    = nil  -- the server forgets it when the connection closes
         claimed_discord_id = nil
         last_item_count    = 0
         deposit_pending    = false

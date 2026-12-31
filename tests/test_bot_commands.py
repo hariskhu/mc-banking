@@ -84,6 +84,16 @@ async def test_withdraw_refusals(bank, alice, mc_id, amount, message):
     assert message in interaction.sent[0].text
 
 
+async def test_withdraw_is_refused_before_confirming_when_the_barrel_is_full(bank, alice):
+    spawn = bank.terminal()
+    manager.claim(spawn, alice, 1)
+    await ws.handle_terminal_message(spawn, {"type": "barrel", "payload": {"free_slots": 0}})
+    interaction = FakeInteraction(alice)
+    await bot.withdraw_cmd.callback(interaction, spawn, material(IRON), 1)
+    [sent] = interaction.sent
+    assert "only has 0" in sent.text and sent.view is None
+
+
 async def test_admin_simulations_and_supply(bank, alice):
     member, interaction = SimpleNamespace(id=int(alice)), FakeInteraction(alice)
     await bot.zz_sim_deposit.callback(interaction, member, material(IRON), 10)

@@ -317,3 +317,27 @@ async def test_cleanup_keeps_unfinished_purchases(bank, alice, shop, logs):
     assert bank.run(delete_old_records, days=-1) == 0
     bank.run(settle_purchase, shop, purchase, 64)
     assert bank.run(delete_old_records, days=-1) == 1
+
+
+# ── Room in the output barrel ────────────────────────────────────────────────
+
+async def test_no_charge_when_the_output_has_no_room(bank, alice, shop, logs):
+    stock = lambda **extra: ws.handle_terminal_message(shop, {"type": "stock", "payload": {
+        "items": [{"listing_id": logs, "count": 200, **extra}], "free_slots": 2,
+    }})
+    await stock()
+    with pytest.raises(ValueError, match="needs 3 free slots.*only has 2"):
+        await claim_and_buy(bank, alice, logs, 3)
+    await stock(stack_size=16)  # 64 of them need 4 slots
+    with pytest.raises(ValueError, match="needs 4 free slots"):
+        await claim_and_buy(bank, alice, logs)
+    assert bank.balance(alice) == 100
+    await stock()
+    await claim_and_buy(bank, alice, logs, 2)
+    assert bank.balance(alice) == 80
+
+
+async def test_shops_running_the_old_program_still_work(bank, alice, shop, logs):
+    await ws.handle_terminal_message(shop, {"type": "stock", "payload": {"items": [{"listing_id": logs, "count": 200}]}})
+    await claim_and_buy(bank, alice, logs, 3)
+    assert bank.balance(alice) == 70
