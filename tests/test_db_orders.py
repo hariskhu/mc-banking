@@ -23,9 +23,9 @@ from scenarios import COPPER, DIAMOND, GOLD, IRON, NOBODY, D, as_items
 
 @pytest.fixture
 def supplier(bank):
-    """Has stocked 20 diamonds, far below target, so they cost $40 each."""
+    """Has stocked 20 diamonds, which always cost $40, and 180 gold ingots, which cost $4 when this scarce."""
     supplier = bank.player("supplier")
-    bank.deposit(supplier, (DIAMOND, 20))
+    bank.deposit(supplier, (DIAMOND, 20), (GOLD, 1620))
     return supplier
 
 
@@ -50,17 +50,17 @@ def statuses(bank, player):
 # ── Placing and cancelling ───────────────────────────────────────────────────
 
 def test_order_takes_no_money_until_it_fills(bank, alice):
-    first = order(bank, alice, DIAMOND, 10, 300)
+    first = order(bank, alice, GOLD, 900, 300)
     assert fill(bank) == []
-    assert (bank.balance(alice), bank.supply(DIAMOND)) == (1000, 20)
+    assert (bank.balance(alice), bank.supply(GOLD)) == (1000, 1620)
     shown = bank.run(get_order, alice)
-    assert (shown["id"], shown["description"], shown["waiting_for"]) == (first, "Diamond (10)", "price (now $400.00)")
+    assert (shown["id"], shown["description"], shown["waiting_for"]) == (first, "Gold (100 ingots)", "price (now $400.00)")
 
 
 @pytest.mark.parametrize("mc_id, quantity, maximum, match", [
     (DIAMOND, 0, 5, "positive"),
     (DIAMOND, 5, 0, "positive"),
-    (IRON, 90, "9.99", "never fill"),
+    (DIAMOND, 10, "399.99", "never fill"),
     (IRON, 81 * 64 * 28, 100_000, "barrel"),
     ("minecraft:dirt", 1, 5, "Unknown material"),
 ])
@@ -98,7 +98,7 @@ async def test_one_order_at_a_time(bank, alice):
 
 
 def test_cancel(bank, alice, supplier):
-    mine = order(bank, alice, DIAMOND, 1, 5)
+    mine = order(bank, alice, GOLD, 9, 1)
     with pytest.raises(ValueError, match="no open order"):
         bank.run(cancel_order, supplier)
     assert bank.run(cancel_order, alice) == mine
@@ -131,17 +131,17 @@ async def test_open_order_only_blocks_bank_withdrawals(bank, alice, supplier):
 # ── Filling ──────────────────────────────────────────────────────────────────
 
 def test_fills_when_the_price_drops(bank, alice, supplier):
-    mine = order(bank, alice, DIAMOND, 10, 300)
-    bank.deposit(supplier, (DIAMOND, 100))
-    assert fill(bank) == []  # 120 in the vault: about $30 each
-    bank.deposit(supplier, (DIAMOND, 100))
-    cost = bank.run(quote_withdrawal, DIAMOND, 10)
+    mine = order(bank, alice, GOLD, 900, 300)
+    bank.deposit(supplier, (GOLD, 3780))
+    assert fill(bank) == []  # 600 ingots in the vault: about $3.05 each, and more as they're bought
+    bank.deposit(supplier, (GOLD, 5400))
+    cost = bank.run(quote_withdrawal, GOLD, 900)
     assert cost < 300
 
     assert fill(bank) == [(mine, True)]
-    assert (bank.balance(alice), bank.supply(DIAMOND)) == (1000 - cost, 210)
+    assert (bank.balance(alice), bank.supply(GOLD)) == (1000 - cost, 9900)
     assert statuses(bank, alice) == {mine: OrderStatus.ready}
-    assert bank.run(get_reserved) == {DIAMOND: 10}
+    assert bank.run(get_reserved) == {GOLD: 900}
     assert fill(bank) == []
 
 
@@ -153,22 +153,22 @@ def test_exactly_the_maximum_is_enough(bank, alice):
 
 def test_oldest_goes_first_and_others_are_tried_next(bank, alice):
     bob, carol, dave = (bank.player(name, 1000) for name in ("bob", "carol", "dave"))
-    too_cheap = order(bank, alice, DIAMOND, 10, 100)
-    first = order(bank, bob, DIAMOND, 15, 700)
-    no_stock_left = order(bank, carol, DIAMOND, 15, 700)
-    small = order(bank, dave, DIAMOND, 5, 700)
+    too_cheap = order(bank, alice, GOLD, 900, 100)
+    first = order(bank, bob, GOLD, 1215, 700)
+    no_stock_left = order(bank, carol, GOLD, 1215, 700)
+    small = order(bank, dave, GOLD, 405, 700)
     assert fill(bank) == [(first, True), (small, True)]
     assert statuses(bank, alice) == {too_cheap: OrderStatus.open}
     waiting = bank.run(get_order, carol)
     assert (waiting["id"], waiting["waiting_for"], waiting["ahead"]) == (no_stock_left, "stock", 1)
 
 
-def test_iron_orders_wait_for_stock(bank, alice, supplier):
-    mine = order(bank, alice, IRON, 90, 10)
+def test_diamond_orders_wait_for_stock(bank, alice, supplier):
+    mine = order(bank, alice, DIAMOND, 25, 1000)
     assert fill(bank) == []
-    bank.deposit(supplier, (IRON, 90))
+    bank.deposit(supplier, (DIAMOND, 5))
     assert fill(bank) == [(mine, True)]
-    assert bank.balance(alice) == 990
+    assert bank.balance(alice) == 0
 
 
 def test_cannot_afford_it_yet(bank, alice):

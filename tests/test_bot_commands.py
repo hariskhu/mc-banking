@@ -9,7 +9,7 @@ from app.routes import ws
 from app.ws.manager import manager
 from app.services.terminals import start_deposit
 from bot import main as bot
-from scenarios import DIAMOND, GOLD, IRON, as_items
+from scenarios import DIAMOND, GOLD, IRON, D, as_items
 
 
 class FakeInteraction:
@@ -56,9 +56,9 @@ async def test_exchange_rates(alice):
     interaction = FakeInteraction(alice)
     await bot.exchange_rates_cmd.callback(interaction)
     lines = interaction.sent[0].embed.description.splitlines()
-    assert lines[0] == "**Diamond**: $20.00 each | Supply: 400"
-    assert "**Gold**: $5.00 per ingot | Supply: 2,000" in lines
-    assert "**Iron**: $1.00 per ingot *(fixed)* | Supply: 1,000" in lines
+    assert lines[0] == "**Diamond**: $40.00 each *(fixed)* | Supply: 400"
+    assert "**Gold**: $2.00 per ingot | Supply: 2,000" in lines
+    assert "**Iron**: $0.50 per ingot | Supply: 1,000" in lines
 
 
 async def test_withdraw_takes_ingots(bank, alice):
@@ -67,7 +67,7 @@ async def test_withdraw_takes_ingots(bank, alice):
     interaction = FakeInteraction(alice)
     await bot.withdraw_cmd.callback(interaction, spawn, material(IRON), 40)
     [sent] = interaction.sent
-    assert (fields(sent.embed)["Quantity"], fields(sent.embed)["Cost"]) == ("40 ingots", "**$40.00**")
+    assert (fields(sent.embed)["Quantity"], fields(sent.embed)["Cost"]) == ("40 ingots", "**$20.00**")
     assert sent.view.items == [{"mc_id": IRON, "quantity": 360}]
 
 
@@ -86,7 +86,7 @@ async def test_admin_simulations_and_supply(bank, alice):
     member, interaction = SimpleNamespace(id=int(alice)), FakeInteraction(alice)
     await bot.zz_sim_deposit.callback(interaction, member, material(IRON), 10)
     await bot.zz_sim_withdrawal.callback(interaction, member, material(IRON), 5)
-    assert bank.balance(alice) == 1005
+    assert bank.balance(alice) == D("1002.50")
     assert [fields(s.embed)["Quantity"] for s in interaction.sent] == ["10 ingots", "5 ingots"]
 
     await bot.zz_bank_supply.callback(interaction, ephemeral=True)
@@ -101,7 +101,7 @@ async def test_deposit_preview(bank, alice, monkeypatch):
         "discord_id": alice, "items": as_items([(IRON, 95), (DIAMOND, 0)]),
     }})
     [sent] = channel.sent
-    assert sent.embed.description == "**Iron** (10 ingots, 5 nuggets): **$10.55**"
+    assert sent.embed.description == "**Iron** (10 ingots, 5 nuggets): **$5.27**"
     sent.view.stop()
 
 
@@ -121,8 +121,8 @@ def dms(monkeypatch):
 
 async def test_order_from_placing_to_collecting(bank, alice, dms):
     interaction = FakeInteraction(alice)
-    await bot.order_cmd.callback(interaction, material(IRON), 1500, "$1,500")
-    assert "1,500 ingots" in interaction.sent[-1].embed.description
+    await bot.order_cmd.callback(interaction, material(IRON), 3000, "$1,500")
+    assert "3,000 ingots" in interaction.sent[-1].embed.description
     await bot.orders_cmd.callback(interaction)
     assert "Waiting for stock\nOrders ahead of you: 0" in interaction.sent[-1].embed.description
 
@@ -135,20 +135,20 @@ async def test_order_from_placing_to_collecting(bank, alice, dms):
     # A deposit at a terminal brings enough iron, and alice earns enough to pay
     deposit = bank.run(start_deposit, alice, spawn)
     await ws.handle_terminal_message(spawn, {"type": "deposit_complete", "payload": {
-        "key": "k", "deposit_id": deposit, "items": as_items([(IRON, 4500)]),
+        "key": "k", "deposit_id": deposit, "items": as_items([(IRON, 18_900)]),
     }})
-    assert bank.balance(alice) == 0
+    assert bank.balance(alice) == D("549.99")  # 1,000 + 1,023.13 earned - 1,473.14 for the order
     assert dms[-1][0] == alice and "filled" in dms[-1][1]
 
     await bot.collect_cmd.callback(interaction, spawn)
-    assert "1,500 ingots" in interaction.sent[-1].text
+    assert "3,000 ingots" in interaction.sent[-1].text
     [withdrawal] = bank.pending()
     await ws.handle_terminal_message(spawn, {"type": "dispense_failed", "payload": {
         "key": "k", "withdrawal_id": withdrawal, "items": {}, "reason": "the barrel is too full",
     }})
     assert "still yours" in dms[-1][1]
     await bot.zz_bank_supply.callback(interaction, ephemeral=True)
-    assert "1,500 ingots held for orders" in fields(interaction.sent[-1].embed)["Iron"]
+    assert "3,000 ingots held for orders" in fields(interaction.sent[-1].embed)["Iron"]
 
 
 async def test_order_bad_input_and_cancelling(bank, alice, dms):
@@ -164,7 +164,7 @@ async def test_order_bad_input_and_cancelling(bank, alice, dms):
 
 
 async def test_commands_trigger_filling(bank, alice, dms):
-    await bot.order_cmd.callback(FakeInteraction(alice), material(DIAMOND), 1, "25")
+    await bot.order_cmd.callback(FakeInteraction(alice), material(DIAMOND), 1, "40")
     await bot.on_app_command_completion(None, None)
     assert "filled" in dms[0][1]
 
@@ -175,7 +175,7 @@ async def test_stale_refunds_tell_players(bank, alice, dms, monkeypatch):
     monkeypatch.setattr(bot, "fail_stale_withdrawals", lambda s: original(s, older_than_minutes=-1))
     interaction = FakeInteraction(alice)
     await bot.zz_refund_stale_withdrawals.callback(interaction)
-    assert dms == [(alice, "Your withdrawal request **#1** timed out. $1.00 was refunded.")]
+    assert dms == [(alice, "Your withdrawal request **#1** timed out. $0.50 was refunded.")]
 
 
 # ── Guild shops ──────────────────────────────────────────────────────────────

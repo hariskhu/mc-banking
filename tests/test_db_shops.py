@@ -215,7 +215,7 @@ async def test_removing_the_listing_does_not_affect_a_sale_in_progress(bank, dms
 
 
 async def test_buying_is_allowed_with_an_open_order(bank, alice, shop, logs):
-    bank.run(place_order, alice, DIAMOND, 1, D(1))
+    bank.run(place_order, alice, DIAMOND, 1, D(40))
     await claim_and_buy(bank, alice, logs)
     assert bank.balance(alice) == 90
 

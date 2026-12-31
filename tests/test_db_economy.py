@@ -21,7 +21,7 @@ from app.services.predictions import (
     resolve_prediction,
 )
 from app.services.terminals import refund_pending_withdrawal
-from scenarios import COPPER, DIAMOND, IRON, D
+from scenarios import COPPER, DIAMOND, GOLD, IRON, D
 
 ROOT = Path(__file__).parent.parent
 
@@ -33,10 +33,10 @@ async def test_server_week(bank):
 
     # Day 1: everyone brings materials
     expected = D(0)
-    expected += bank.deposit(supplier, (IRON, 45_000), (DIAMOND, 150), (COPPER, 30_000))["total"]
+    expected += bank.deposit(supplier, (IRON, 45_000), (GOLD, 9_000), (COPPER, 30_000))["total"]
     for player in (alice, bob, carol):
-        expected += bank.deposit(player, (IRON, 4500))["total"]
-    assert bank.balance(alice) == 500
+        expected += bank.deposit(player, (DIAMOND, 15))["total"]
+    assert bank.balance(alice) == 600
     assert bank.total_money() == expected
 
     # Day 2: trading and a guild
@@ -45,7 +45,7 @@ async def test_server_week(bank):
     bank.run(guild_deposit, alice, D(200))
     bank.run(guild_deposit, bob, D(100))
     bank.run(guild_withdraw_approved, carol, D(50))
-    assert (bank.balance(alice), bank.balance(bob), bank.balance(carol)) == (D("174.50"), D("525.50"), 550)
+    assert (bank.balance(alice), bank.balance(bob), bank.balance(carol)) == (D("274.50"), D("625.50"), 650)
     assert bank.treasury(carol) == 250
     assert bank.total_money() == expected
 
@@ -58,14 +58,14 @@ async def test_server_week(bank):
     prediction = bank.run(create_prediction, "Will it rain?", alice, read=lambda p: p.id)
     bank.run(place_bet, carol, D(50), PredictionSide.yes)
     bank.run(refund_prediction, prediction)
-    assert (bank.balance(alice), bank.balance(bob), bank.balance(carol)) == (D("274.50"), D("425.50"), 550)
+    assert (bank.balance(alice), bank.balance(bob), bank.balance(carol)) == (D("374.50"), D("525.50"), 650)
     assert bank.total_money() == expected
 
     # Day 4: one withdrawal goes through, another fails and is refunded
     spawn = bank.terminal()
-    await bank.request(bob, spawn, (IRON, 900))
-    expected -= 100
-    failed = await bank.request(carol, spawn, (IRON, 1800))
+    await bank.request(bob, spawn, (DIAMOND, 3))
+    expected -= 120
+    failed = await bank.request(carol, spawn, (DIAMOND, 5))
     assert bank.total_money() == expected - 200
     bank.run(refund_pending_withdrawal, failed)
     assert bank.total_money() == expected
@@ -79,7 +79,7 @@ async def test_server_week(bank):
     bank.run(guild_withdraw, carol, D(250))
     bank.run(disband_guild, alice)
 
-    assert (bank.balance(alice), bank.balance(bob), bank.balance(carol)) == (D("274.50"), D("325.50"), 825)
+    assert (bank.balance(alice), bank.balance(bob), bank.balance(carol)) == (D("374.50"), D("405.50"), 925)
     assert bank.leaderboard() == []
     assert bank.total_money() == expected
 

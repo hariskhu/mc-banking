@@ -10,21 +10,32 @@ CENT = Decimal("0.01")
 PRICE_CAP_MULTIPLIER = 2  # prices stop rising at this many times the base price
 ELASTICITY = Decimal("0.35")
 
-# Iron is the unit of account: always $1 an ingot, so its elasticity is 0 and its ideal supply is
-# only a reserve goal. The other targets are 8x a typical haul, which moves the price about 4%.
+# A full 3x3x9 Create vault has 1,620 slots, each holding 576 ingots (or diamonds) stored as blocks
+VAULT_SLOTS     = 1_620
+INGOTS_PER_SLOT = 576
+
+# Diamonds are the unit of account, since they can't be farmed: always $40, so their elasticity is 0
+# and their ideal supply is only a reserve goal. The rest are worth $0 once they fill their slots, so
+# there's a limit to what a farm can earn. The remaining 567 slots are for diamonds.
 MATERIALS = [
-    # name, base unit, units per ingot, price per ingot, ideal supply in ingots, elasticity
-    ("Iron",    "minecraft:iron_nugget", 9, Decimal("1.00"),  16_000, Decimal("0")),
-    ("Copper",  "create:copper_nugget",  9, Decimal("0.20"),  16_000, ELASTICITY),
-    ("Zinc",    "create:zinc_nugget",    9, Decimal("0.30"),   8_000, ELASTICITY),
-    ("Gold",    "minecraft:gold_nugget", 9, Decimal("5.00"),   2_000, ELASTICITY),
-    ("Diamond", "minecraft:diamond",     1, Decimal("20.00"),    400, ELASTICITY),
+    # name, base unit, units per ingot, price per ingot, ideal supply in ingots, elasticity, vault slots
+    ("Iron",    "minecraft:iron_nugget", 9, Decimal("0.25"),  16_000, ELASTICITY,   324),
+    ("Copper",  "create:copper_nugget",  9, Decimal("0.20"),  16_000, ELASTICITY,   324),
+    ("Zinc",    "create:zinc_nugget",    9, Decimal("0.50"),   8_000, ELASTICITY,   324),
+    ("Gold",    "minecraft:gold_nugget", 9, Decimal("2.00"),   2_000, ELASTICITY,   81),
+    ("Diamond", "minecraft:diamond",     1, Decimal("40.00"),    400, Decimal("0"), None),
 ]
+
+# In base units. Kept out of the database, whose existing tables can't gain columns.
+FULL_SUPPLY = {
+    mc_id: slots * INGOTS_PER_SLOT * units
+    for _, mc_id, units, _, _, _, slots in MATERIALS if slots
+}
 
 
 def seed_materials(session: Session):
     """Creates missing materials and applies the settings above to existing ones, keeping supplies."""
-    for name, mc_id, units, price, ideal, elasticity in MATERIALS:
+    for name, mc_id, units, price, ideal, elasticity, _ in MATERIALS:
         material = session.scalar(select(Material).where(Material.mc_id == mc_id))
         if not material:
             material = Material(mc_id=mc_id, current_supply=0)
@@ -64,12 +75,26 @@ def _cap_supply(material: Material) -> float:
     return material.ideal_supply / PRICE_CAP_MULTIPLIER ** (1 / float(material.elasticity))
 
 
+def _room_left(material: Material, supply: float) -> float:
+    """The share of the room above the ideal supply that's still free, from 1 down to 0."""
+    full = FULL_SUPPLY[material.mc_id]
+    return max(full - supply, 0) / (full - material.ideal_supply)
+
+
+def is_full(material: Material) -> bool:
+    """Whether the vault has as much as it wants, so more is worth nothing."""
+    return material.elasticity != 0 and material.current_supply >= FULL_SUPPLY[material.mc_id]
+
+
 def spot_price(material: Material) -> Decimal:
     """Dollars per ingot (or diamond) at the current supply."""
     if material.elasticity == 0:
         return material.base_price
-    supply = max(material.current_supply, _cap_supply(material))
-    ratio  = (material.ideal_supply / supply) ** float(material.elasticity)
+    supply, ideal = material.current_supply, material.ideal_supply
+    if supply > ideal:
+        ratio = _room_left(material, supply) ** 2
+    else:
+        ratio = (ideal / max(supply, _cap_supply(material))) ** float(material.elasticity)
     return (material.base_price * Decimal(str(ratio))).quantize(Decimal("0.0001"), ROUND_HALF_UP)
 
 
@@ -83,14 +108,17 @@ def _value_between(material: Material, low: int, high: int) -> Decimal:
     ideal = float(material.ideal_supply)
     cap   = _cap_supply(material)
 
-    # In units at the base price: a flat part where the price is capped, then the curve
+    # In units at the base price: a flat part where the price is capped, the curve up to the ideal
+    # supply, then the fall to nothing when the vault is full
     capped = PRICE_CAP_MULTIPLIER * (min(high, cap) - min(low, cap))
-    start, end = max(low, cap), max(high, cap)
+    start, end = min(max(low, cap), ideal), min(max(high, cap), ideal)
     if abs(e - 1) < 1e-9:
         curved = ideal * math.log(end / start)
     else:
         curved = ideal ** e / (1 - e) * (end ** (1 - e) - start ** (1 - e))
-    return unit_price * Decimal(str(capped + curved))
+    room    = FULL_SUPPLY[material.mc_id] - ideal
+    falling = room / 3 * (_room_left(material, max(low, ideal)) ** 3 - _room_left(material, max(high, ideal)) ** 3)
+    return unit_price * Decimal(str(capped + curved + falling))
 
 
 def _deposit_value(material: Material, quantity: int) -> Decimal:

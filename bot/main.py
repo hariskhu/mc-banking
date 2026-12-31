@@ -217,8 +217,8 @@ async def info(interaction: discord.Interaction):
     embed.add_field(
         name="💱 Trade materials",
         value=(
-            "The bank buys and sells iron, copper, zinc, gold and diamonds. Iron is always **$1** per ingot. "
-            "Other prices rise when the bank is low on a material and fall when it has plenty. "
+            "The bank buys and sells iron, copper, zinc, gold and diamonds. Diamonds are always **$40** each. "
+            "Other prices rise when the bank is low on a material and fall as its vault fills up. "
             "See `/exchange_rates`."
         ),
         inline=False,
