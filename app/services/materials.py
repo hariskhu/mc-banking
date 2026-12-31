@@ -1,9 +1,11 @@
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from sqlalchemy.orm import Session
 from sqlalchemy import select
+from app.models.account import Account
 from app.models.material import Material
 from app.models.transaction import Transaction, TransactionType
 from app.services.banking import _get_player_account
+from app.services.guild import find_guild
 import math
 
 CENT = Decimal("0.01")
@@ -173,9 +175,25 @@ def process_deposit(session: Session, discord_id: str, items: list[dict]) -> dic
     return result
 
 
+def _get_deposit_account(session: Session, discord_id: str) -> tuple[Account, str | None]:
+    """Where a player's deposits go: their guild's treasury, or their own account. Locked.
+
+    Also returns the guild's name.
+    """
+    if guild := find_guild(session, discord_id):
+        name = guild.name
+        treasury = session.scalar(select(Account).where(Account.guild_id == guild.id).with_for_update())
+        if treasury:  # gone if the guild was disbanded while waiting for the lock
+            return treasury, name
+    return _get_player_account(session, discord_id), None
+
+
 def credit_deposit(session: Session, discord_id: str, items: list[dict]) -> dict:
-    """Doesn't commit, so callers can record something else in the same transaction."""
-    account   = _get_player_account(session, discord_id)
+    """Pays the player's guild if they're in one, otherwise the player.
+
+    Doesn't commit, so callers can record something else in the same transaction.
+    """
+    account, guild_name = _get_deposit_account(session, discord_id)
     materials = _lock_materials(session, items)
     breakdown = []
 
@@ -197,7 +215,7 @@ def credit_deposit(session: Session, discord_id: str, items: list[dict]) -> dict
         type=TransactionType.deposit,
         note=f"Material deposit: {_describe(breakdown)}",
     ))
-    return {"total": total, "breakdown": breakdown}
+    return {"total": total, "breakdown": breakdown, "guild": guild_name}
 
 
 def process_withdrawal(session: Session, discord_id: str, items: list[dict]) -> dict:

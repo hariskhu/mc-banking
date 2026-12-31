@@ -2,6 +2,7 @@ from decimal import Decimal
 from sqlalchemy.orm import Session
 from sqlalchemy import delete, select, update as sql_update
 from app.models.guild import Guild, GuildMember, GuildRole
+from app.models.guild_payroll import DEFAULT_SALARY, GuildPayroll, payday_hour
 from app.models.account import Account
 from app.models.player import Player
 from app.models.shop_purchase import PurchaseStatus, ShopPurchase
@@ -22,6 +23,17 @@ def get_guild(session: Session, discord_id: str) -> Guild:
     player_id = _get_player_id(session, discord_id)
     membership = _get_membership(session, player_id)
     return session.get(Guild, membership.guild_id)
+
+
+def find_guild(session: Session, discord_id: str) -> Guild | None:
+    """The player's guild, or None if they aren't in one or aren't registered."""
+    return session.scalar(
+        select(Guild)
+        .join(GuildMember, GuildMember.guild_id == Guild.id)
+        .join(Player, Player.id == GuildMember.player_id)
+        .where(Player.discord_id == discord_id)
+    )
+
 
 def get_guild_by_name(session: Session, name: str) -> Guild:
     guild = session.scalar(select(Guild).where(Guild.name == name))
@@ -86,6 +98,7 @@ def create_guild(session: Session, name: str, captain_discord_id: str) -> Guild:
 
     session.add(Account(guild_id=guild.id, balance=Decimal("0")))
     session.add(GuildMember(guild_id=guild.id, player_id=captain_id, role=GuildRole.captain))
+    session.add(GuildPayroll(guild_id=guild.id, hourly_salary=DEFAULT_SALARY, last_payday=payday_hour()))
     session.commit()
     return guild
 
@@ -217,12 +230,14 @@ def disband_guild(session: Session, captain_discord_id: str) -> str:
     ):
         raise ValueError("One of your shops has an unfinished purchase. Try again once it's done.")
 
+    # Locked, so a member's deposit can't land between this check and the account being deleted
     guild_account = session.scalar(
-        select(Account).where(Account.guild_id == guild_id)
+        select(Account).where(Account.guild_id == guild_id).with_for_update()
     )
     if guild_account and guild_account.balance > 0:
         raise ValueError("Drain the guild account before disbanding")
 
+    session.execute(delete(GuildPayroll).where(GuildPayroll.guild_id == guild_id))
     session.execute(delete(ShopPurchase).where(ShopPurchase.terminal_id.in_(shop_ids)))
     session.execute(delete(ShopListing).where(ShopListing.terminal_id.in_(shop_ids)))
     session.execute(delete(Terminal).where(Terminal.id.in_(shop_ids)))

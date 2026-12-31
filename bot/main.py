@@ -2,6 +2,7 @@ import os
 import discord
 import logging
 import sys
+from datetime import time
 from discord import app_commands
 from discord.ext import tasks
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
@@ -37,6 +38,7 @@ from app.services.guild import (
     get_all_guilds,
     get_guild_members,
 )
+from app.services.payroll import get_salary, run_payday, set_salary
 from app.services.predictions import (
     get_active_prediction,
     create_prediction,
@@ -176,6 +178,26 @@ async def fill_orders():
             )
 
 
+async def pay_salaries():
+    """Pays guild salaries for this hour, unless that's already happened. Never raises."""
+    try:
+        with SessionLocal() as session:
+            missed = run_payday(session)
+    except Exception:
+        logger.exception("Payday failed")
+        return
+
+    for m in missed:
+        for discord_id in m.discord_ids:
+            await notify(
+                discord_id,
+                f"**{m.guild_name}** couldn't pay salaries this hour. It needs **${m.needed:,.2f}** to pay everyone "
+                f"**${m.salary:,.2f}**, but the treasury has **${m.treasury:,.2f}**. Paydays will start again once "
+                f"it can cover everyone. You won't be told about each one missed until then.",
+            )
+    await fill_orders()  # members may be able to afford an order now
+
+
 @client.event
 async def on_app_command_completion(interaction: discord.Interaction, command):
     # Any command may have changed a balance, and checking is one small query when nothing is open
@@ -246,7 +268,11 @@ async def info(interaction: discord.Interaction):
     )
     embed.add_field(
         name="🏛️ Guilds",
-        value="Share a treasury with `/create_guild` or `/join_guild`, and compete on the `/guild_leaderboard`.",
+        value=(
+            "Share a treasury with `/create_guild` or `/join_guild`, and compete on the `/guild_leaderboard`. "
+            "While you're in a guild, your terminal deposits go to its treasury, and every member is paid the "
+            "same salary each hour. The captain sets it with `/guild_salary`."
+        ),
         inline=False,
     )
     embed.add_field(
@@ -446,7 +472,12 @@ async def create_guild_cmd(interaction: discord.Interaction, name: str):
     with SessionLocal() as session:
         try:
             create_guild(session, name=stripped, captain_discord_id=str(interaction.user.id))
-            await interaction.followup.send(f"Successfully created your guild: **{stripped}**! 🏛️")
+            salary = get_salary(session, str(interaction.user.id))
+            await interaction.followup.send(
+                f"Successfully created your guild: **{stripped}**! 🏛️\n"
+                f"Members' terminal deposits now go to its treasury, which pays everyone **${salary:,.2f}** "
+                f"each hour. Change that with `/guild_salary`."
+            )
         except ValueError as e:
             msg = str(e)
             if "already exists" in msg:
@@ -489,7 +520,8 @@ async def join_guild_cmd(interaction: discord.Interaction, guild_name: str):
         title="Guild Join Request",
         description=(
             f"<@{interaction.user.id}> wants to join **{guild_name}**.\n\n"
-            f"<@{captain_discord.id}>, do you want to accept them?"
+            f"<@{captain_discord.id}>, do you want to accept them?\n\n"
+            f"Members' terminal deposits go to the guild treasury, and everyone is paid the same hourly salary from it."
         ),
         color=discord.Color.blue(),
     )
@@ -760,6 +792,40 @@ async def guild_withdraw_cmd(interaction: discord.Interaction, amount: str):
     msg = await interaction.followup.send(embed=embed, view=view)
     view.message = msg
 
+@tree.command(name="guild_salary", description="Set what every guild member is paid each hour (captain only)")
+@app_commands.describe(amount="Hourly pay per member, or 0 to turn salaries off")
+async def guild_salary_cmd(interaction: discord.Interaction, amount: str):
+    await interaction.response.defer()
+
+    try:
+        salary = Decimal(amount.strip().lstrip("$").replace(",", "")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        salary = None
+    if salary is None or not salary.is_finite():
+        await interaction.followup.send("Invalid amount.")
+        return
+
+    with SessionLocal() as session:
+        try:
+            discord_id = str(interaction.user.id)
+            set_salary(session, discord_id, salary)
+            members = len(get_guild_members(session, discord_id))
+        except PermissionError:
+            await interaction.followup.send("Only the captain can change the salary.")
+            return
+        except ValueError as e:
+            await interaction.followup.send(str(e))
+            return
+
+    if not salary:
+        await interaction.followup.send("Salaries are now turned off.")
+        return
+    await interaction.followup.send(
+        f"Every member will now be paid **${salary:,.2f}** each hour. "
+        f"With {members} member{'s' if members != 1 else ''}, that costs the treasury **${salary * members:,.2f}** an hour."
+    )
+
+
 @tree.command(name="guild_info", description="View your guild's details")
 async def guild_info_cmd(interaction: discord.Interaction):
     await interaction.response.defer()
@@ -775,6 +841,7 @@ async def guild_info_cmd(interaction: discord.Interaction):
             guild = get_guild(session, discord_id)
             guild_bal = get_guild_bal(session, discord_id)
             members = get_guild_members(session, discord_id)
+            salary = get_salary(session, discord_id)
 
         except ValueError as e:
             msg = str(e)
@@ -801,6 +868,20 @@ async def guild_info_cmd(interaction: discord.Interaction):
     )
     embed.add_field(name="Treasury", value=f"${guild_bal:.2f}", inline=True)
     embed.add_field(name="Members", value=str(len(members)), inline=True)
+    if salary:
+        cost     = salary * len(members)
+        paydays  = int(guild_bal // cost)
+        embed.add_field(
+            name="Hourly Salary",
+            value=(
+                f"${salary:,.2f} each, ${cost:,.2f} in total\n"
+                + (f"The treasury covers {paydays:,} payday{'s' if paydays != 1 else ''}" if paydays
+                   else "⚠️ The treasury can't cover the next payday")
+            ),
+            inline=False,
+        )
+    else:
+        embed.add_field(name="Hourly Salary", value="Off", inline=False)
     await interaction.followup.send(embed=embed)
 
 
@@ -1221,6 +1302,7 @@ async def zz_sim_deposit(interaction: discord.Interaction, member: discord.Membe
     embed.add_field(name="New Supply", value=format_amount(b["new_supply"], b["units_per_ingot"]), inline=True)
     embed.add_field(name="New Spot Price", value=f"${b['spot_price']:,.2f}", inline=True)
     embed.add_field(name="Total Credited", value=f"**${result['total']:,.2f}**", inline=False)
+    embed.add_field(name="Paid to", value=result["guild"] or "Their account", inline=False)
     await interaction.followup.send(embed=embed)
 
 
@@ -1932,7 +2014,15 @@ async def on_ready():
     logger.info(f"Logged in as {client.user}")
     if not daily_cleanup.is_running():
         daily_cleanup.start()
-    await fill_orders()
+    if not hourly_payday.is_running():
+        hourly_payday.start()
+    await pay_salaries()  # in case the bot was restarting when the hour changed; also fills orders
+
+# Once an hour rather than polling, so the database can go idle in between. Just after the hour, since
+# a timer that fired early would find the hour already paid.
+@tasks.loop(time=[time(hour=h, second=5) for h in range(24)])
+async def hourly_payday():
+    await pay_salaries()
 
 @tasks.loop(hours=24)
 async def daily_cleanup():

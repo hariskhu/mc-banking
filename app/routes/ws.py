@@ -6,7 +6,8 @@ from bot.main import client, fill_orders, notify
 from bot.cogs.ui.terminal_views import DepositConfirmView
 from app.services.terminals import AlreadySettled, complete_deposit, confirm_withdrawal
 from app.services.shops import record_stock, send_listings, settle_purchase
-from app.services.materials import format_amount, get_material, quote_deposit
+from app.services.guild import find_guild
+from app.services.materials import format_amount, get_material, is_full, quote_deposit
 from decimal import Decimal
 import json
 import logging
@@ -106,7 +107,10 @@ async def handle_terminal_message(terminal_id: int, data: dict):
                         "material": material.name,
                         "amount":   format_amount(quantity, material.units_per_ingot),
                         "value":    quote_deposit(session, item["mc_id"], quantity),
+                        "full":     is_full(material),
                     })
+                guild = find_guild(session, discord_id)
+                guild_name = guild.name if guild else None
                 total = sum((b["value"] for b in breakdown), Decimal("0"))
 
             except Exception as e:
@@ -119,6 +123,7 @@ async def handle_terminal_message(terminal_id: int, data: dict):
 
         lines = [
             f"**{b['material']}** ({b['amount']}): **${b['value']:,.2f}**"
+            + (" ⚠️ The vault is full of this, so it pays nothing." if b["full"] else "")
             for b in breakdown
         ]
         embed = discord_lib.Embed(
@@ -127,6 +132,11 @@ async def handle_terminal_message(terminal_id: int, data: dict):
             color=discord_lib.Color.green(),
         )
         embed.add_field(name="Total", value=f"**${total:,.2f}**", inline=False)
+        embed.add_field(
+            name="Paid to",
+            value=f"🏛️ **{guild_name}**'s treasury" if guild_name else "Your account",
+            inline=False,
+        )
         embed.set_footer(text="You have 60 seconds to confirm. You are paid for what is in the barrel when you do.")
 
         view = DepositConfirmView(
@@ -261,9 +271,10 @@ async def handle_deposit_complete(terminal_id: int, payload: dict):
             f"**{b['material']}** ({format_amount(b['quantity'], b['units_per_ingot'])}): **${b['value']:,.2f}**"
             for b in result["breakdown"]
         ]
+        paid_to = f"**{result['guild']}**'s treasury" if result["guild"] else "your account"
         embed = discord_lib.Embed(
             title="✅ Deposit Confirmed",
-            description="\n".join(lines) + f"\n\n**${result['total']:,.2f}** has been credited to your account.",
+            description="\n".join(lines) + f"\n\n**${result['total']:,.2f}** has been credited to {paid_to}.",
             color=discord_lib.Color.green(),
         )
     else:

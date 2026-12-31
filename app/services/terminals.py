@@ -494,7 +494,7 @@ def complete_deposit(session: Session, terminal_id: int, deposit_id: int, items:
         result = credit_deposit(session, discord_id, items)
         deposit.status = DepositStatus.completed
     else:
-        result = {"total": Decimal("0"), "breakdown": []}
+        result = {"total": Decimal("0"), "breakdown": [], "guild": None}
         deposit.status = DepositStatus.failed
     session.commit()
     return {"discord_id": discord_id, **result}

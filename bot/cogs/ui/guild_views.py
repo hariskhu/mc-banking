@@ -40,7 +40,8 @@ class GuildJoinRequestView(discord.ui.View):
                 )
                 try:
                     await self.applicant.send(
-                        f"Your request to join the guild was **accepted** by <@{self.captain.id}>!"
+                        f"Your request to join the guild was **accepted** by <@{self.captain.id}>! "
+                        "Your terminal deposits now go to the guild treasury, and you'll be paid the guild's hourly salary."
                     )
                 except discord.Forbidden:
                     pass

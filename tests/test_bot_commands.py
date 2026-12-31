@@ -1,5 +1,6 @@
 """Discord commands that show prices or amounts, run with a fake interaction."""
 import re
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import discord
@@ -7,6 +8,7 @@ import pytest
 
 from app.routes import ws
 from app.ws.manager import manager
+from app.services.materials import FULL_SUPPLY
 from app.services.terminals import start_deposit
 from bot import main as bot
 from scenarios import DIAMOND, GOLD, IRON, D, as_items
@@ -102,7 +104,82 @@ async def test_deposit_preview(bank, alice, monkeypatch):
     }})
     [sent] = channel.sent
     assert sent.embed.description == "**Iron** (10 ingots, 5 nuggets): **$5.27**"
+    assert fields(sent.embed)["Paid to"] == "Your account"
     sent.view.stop()
+
+
+async def test_deposit_preview_names_the_guild_and_warns_when_full(bank, alice, monkeypatch):
+    bank.guild("Miners", alice)
+    bank.deposit(bank.player("farmer"), (IRON, FULL_SUPPLY[IRON]))
+    channel, spawn = FakeInteraction(), bank.terminal()
+    monkeypatch.setattr(ws, "client", SimpleNamespace(get_channel=lambda _: channel))
+    manager.claim(spawn, alice, 1)
+    await ws.handle_terminal_message(spawn, {"type": "deposit_ready", "payload": {
+        "discord_id": alice, "items": as_items([(IRON, 9), (DIAMOND, 1)]),
+    }})
+    [sent] = channel.sent
+    iron, diamond = sent.embed.description.splitlines()
+    assert "$0.00" in iron and "full" in iron and "full" not in diamond
+    assert "Miners" in fields(sent.embed)["Paid to"]
+    sent.view.stop()
+
+
+async def test_deposit_result_names_the_guild(bank, alice, monkeypatch):
+    shown = []
+
+    async def notify(discord_id, text=None, embed=None):
+        shown.append(embed.description)
+
+    monkeypatch.setattr(ws, "notify", notify)
+    bank.guild("Miners", alice)
+    spawn = bank.terminal()
+    await ws.handle_terminal_message(spawn, {"type": "deposit_complete", "payload": {
+        "key": "k", "deposit_id": bank.run(start_deposit, alice, spawn), "items": as_items([(DIAMOND, 1)]),
+    }})
+    assert "**$40.00** has been credited to **Miners**'s treasury" in shown[0]
+    assert (bank.balance(alice), bank.treasury(alice)) == (1000, 40)
+
+
+# ── Salaries ─────────────────────────────────────────────────────────────────
+
+async def test_salary_commands(bank, alice):
+    member = bank.player("member")
+    bank.guild("Miners", alice, members=[member], treasury=100)
+    captain, other = FakeInteraction(alice), FakeInteraction(member)
+
+    for bad in ("lots", "NaN", "Infinity", "1e99"):
+        await bot.guild_salary_cmd.callback(captain, bad)
+        assert "Invalid" in captain.sent[-1].text or "must be" in captain.sent[-1].text
+    await bot.guild_salary_cmd.callback(other, "50")
+    assert "Only the captain" in other.sent[-1].text
+    await bot.guild_salary_cmd.callback(FakeInteraction(bank.player("loner")), "50")
+
+    await bot.guild_info_cmd.callback(other)
+    assert fields(other.sent[-1].embed)["Hourly Salary"] == "$5.00 each, $10.00 in total\nThe treasury covers 10 paydays"
+    await bot.guild_salary_cmd.callback(captain, "$50.01")
+    assert "**$100.02** an hour" in captain.sent[-1].text
+    await bot.guild_info_cmd.callback(other)
+    assert "can't cover" in fields(other.sent[-1].embed)["Hourly Salary"]
+    await bot.guild_salary_cmd.callback(captain, "0")
+    await bot.guild_info_cmd.callback(other)
+    assert fields(other.sent[-1].embed)["Hourly Salary"] == "Off"
+
+
+async def test_payday_tells_members_once_and_fills_orders(bank, alice, dms, monkeypatch):
+    member = bank.player("member", 39)
+    bank.guild("Miners", alice, members=[member], treasury=10)
+    await bot.order_cmd.callback(FakeInteraction(member), material(DIAMOND), 1, "40")
+    original, hours = bot.run_payday, iter((1, 2, 3))
+    monkeypatch.setattr(bot, "run_payday", lambda s: original(
+        s, datetime.now(timezone.utc) + timedelta(hours=next(hours))
+    ))
+    await bot.pay_salaries()
+    assert bank.balance(member) == 4  # 39 + 5 - 40
+    assert [(who, "filled" in text) for who, text in dms] == [(member, True)]
+    await bot.pay_salaries()
+    await bot.pay_salaries()
+    assert sorted(who for who, text in dms[1:] if "couldn't pay" in text) == sorted([alice, member])
+    assert len(dms) == 3
 
 
 # ── Purchase orders ──────────────────────────────────────────────────────────
