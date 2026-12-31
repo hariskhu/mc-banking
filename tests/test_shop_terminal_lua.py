@@ -117,6 +117,16 @@ def test_reboot_reports_unacknowledged_purchases(shop):
     assert [r["dispensed"] for r in shop.reports()] == [64]
 
 
+def test_claims_and_sales_play_the_note_block_below(shop):
+    pulses = lambda: list(shop.lua.globals().PULSES.values())
+    shop.receive("claim_active", display_name="alice", discord_id="1")
+    assert pulses() == ["bottom on", "bottom off"]
+    shop.put("back", (LOG, 64))
+    buy(shop)
+    assert pulses() == ["bottom on", "bottom off"] * 2
+    assert shop.reports()[0]["dispensed"] == 64
+
+
 def test_monitor(shop):
     shop.put("back", (LOG, 64))
     shop.resume("display")

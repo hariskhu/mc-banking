@@ -57,7 +57,8 @@ local monitor = {
 
 print = function() end
 colors = setmetatable({}, { __index = function(_, k) return k end })
-redstone = { setOutput = function() end }
+PULSES = {}
+redstone = { setOutput = function(side, on) table.insert(PULSES, side .. (on and " on" or " off")) end }
 sleep = function(n) coroutine.yield("sleep", n) end
 os = { clock = function() return CLOCK end, pullEvent = function(e) return coroutine.yield("event", e) end, queueEvent = function() end }
 peripheral = {

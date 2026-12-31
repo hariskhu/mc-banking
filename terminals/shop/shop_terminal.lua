@@ -1,4 +1,4 @@
--- Guild shop. Monitor on top, storage behind the computer, output barrel in front.
+-- Guild shop. Monitor on top, storage behind the computer, output barrel in front, note block below.
 -- The storage can be any inventory: a barrel, chest or Create item vault.
 local TERMINAL_ID = -1                         -- set per shop
 local TOKEN       = "your-token-here"          -- set per shop
@@ -16,7 +16,6 @@ local OUTPUT_SIDE = "front"
 local storage = peripheral.wrap("back")
 local output  = peripheral.wrap(OUTPUT_SIDE)
 local monitor = peripheral.find("monitor")
-local speaker = peripheral.find("speaker")
 
 if not storage or not storage.list then
     error("No storage found. Put a barrel, chest or vault behind the computer")
@@ -229,7 +228,10 @@ local function draw_listings()
 end
 
 local function alert()
-    if speaker then speaker.playNote("harp", 1.0, 10) end
+    -- Pulse redstone below for the note block
+    redstone.setOutput("bottom", true)
+    sleep(0.1)
+    redstone.setOutput("bottom", false)
 end
 
 -- ── WebSocket message handler ─────────────────────────────────────────────────
